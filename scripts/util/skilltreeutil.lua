@@ -9,6 +9,14 @@ local SkillTreeUtil = Class(function(self)
     self._on_deactivate_callbacks = {}
     self._on_initialized_callbacks = {}
     self._on_xp_changed_callbacks = {}
+
+    -- 重点技能：出生注入 / 客户端镜像 / 迁移点回的共享状态
+    self._focus_skills = {}
+    self._focus_installed = false
+    self._focus_spawn_injected = false
+    self._focus_spawn_window = false
+    self._focus_mirrored_player = nil
+    self._focus_mirrored_world = nil
 end)
 
 -- =============================================
@@ -529,6 +537,179 @@ function SkillTreeUtil:Dump()
         print("    [" .. group .. "] " .. table.concat(skills, ", "))
     end
     print("========================================")
+end
+
+-- ============================================================
+-- 重点技能：出生注入 / 客户端镜像 / 迁移点回
+--
+-- SpawnNewPlayerOnServerFromSim 把 selection 交给
+-- SkillTreeUpdater:SetPlayerSkillSelection：SetSkipValidation(true)
+-- 静默激活，随后 SerializeUserSession 把结果写成 skilltreeblob。
+-- 下地 / 重连的 SendFromSkillTreeBlob 按 15 点上限严格校验，
+-- 超预算 blob 一个技能都不应用，客户端于是返还 15 点。
+--
+-- 重点技能只用于选人出生那一次（造无人机 / Woby 快递按钮）；
+-- 迁移握手完成后用官方 ActivateSkill 把客户端已有的合法技能
+-- 点回服务端，服务端按 ≤15 落地，技能点不返还。
+-- 客户端镜像只在本次选人出生有效，下地 / 上地不再重建，
+-- 避免放出服务端不认的假配方。
+--
+-- 服务端 VM 独立，客户端 ValidateCharacterData 钩子改不到服务端
+-- blob；它只负责客户端侧读档时剥掉重点技能。
+-- 角色与技能清单由调用方 RegisterFocusSkills 注册。
+-- ============================================================
+
+-- 来源：模组自实现：基于官方技能树数据的出生请求注入
+function SkillTreeUtil:RegisterFocusSkills(prefab, skills)
+    self._focus_skills[prefab] = skills
+end
+
+-- 来源：官方：SkillTreeUpdater:ActivateSkill（握手后点回合法技能）
+function SkillTreeUtil:_RestoreNormalSkills(inst)
+    local tree = TheSkillTree
+    local prefab = inst.prefab
+    local focus = self._focus_skills[prefab]
+    if tree == nil or focus == nil then return end
+    local current = tree.activatedskills[prefab]
+    local backup = tree.activatedskills_backup and tree.activatedskills_backup[prefab]
+    local source = (current ~= nil and next(current) ~= nil) and current or backup
+    if source == nil then return end
+    local updater = inst.components and inst.components.skilltreeupdater
+    if updater == nil then return end
+
+    local pending = {}
+    for skill in pairs(source) do
+        if not focus[skill] and not updater:IsActivated(skill) then
+            table.insert(pending, skill)
+        end
+    end
+    -- 技能有 must_have_one_of / must_have_all_of 前置，乱序激活会失败，多轮补齐
+    for _ = 1, 8 do
+        if next(pending) == nil then break end
+        local left = {}
+        for _, skill in ipairs(pending) do
+            updater:ActivateSkill(skill)
+            if not updater:IsActivated(skill) then
+                table.insert(left, skill)
+            end
+        end
+        pending = left
+    end
+end
+
+-- 来源：官方：NetworkProxy:SendSpawnRequestToServer / skilltreedata.lua / components/skilltreeupdater.lua
+-- mod API 由 modimport 的调用方注入：require 环境没有 AddPlayerPostInit 等 mod 全局。
+function SkillTreeUtil:InstallFocusSkills(add_player_postinit, add_prefab_postinit)
+    if self._focus_installed then return end
+    local util = self
+
+    -- rpc_id 由官方 skilltree_defs 按角色分配，不写死位号
+    local masks = {}
+    for prefab, skills in pairs(self._focus_skills) do
+        local defs = skilltreedefs.SKILLTREE_DEFS[prefab]
+        local mask, valid = 0, true
+        for skill in pairs(skills) do
+            local def = defs ~= nil and defs[skill] or nil
+            if def == nil or def.rpc_id == nil then
+                valid = false
+                break
+            end
+            mask = bit.bor(mask, 2 ^ def.rpc_id)
+        end
+        if valid then masks[prefab] = mask end
+    end
+    if next(masks) == nil then return end
+    self._focus_installed = true
+
+    -- 保留原始 selection，只补齐缺的技能位；玩家在选人界面点的技能一个不丢
+    -- require 环境带 strict，用 rawget 读引擎全局：版本/时机缺失时静默跳过，不报「未声明」
+    local proxy = rawget(_G, "NetworkProxy")
+    if proxy ~= nil and proxy.SendSpawnRequestToServer ~= nil then
+        local old_spawn = proxy.SendSpawnRequestToServer
+        proxy.SendSpawnRequestToServer = function(proxy_self, character, skin_base,
+                clothing_body, clothing_hand, clothing_legs, clothing_feet,
+                starting_skins, selection, ...)
+            local mask = masks[character]
+            if mask ~= nil then
+                local augmented = {}
+                if type(selection) == "table" then
+                    for i, bits in ipairs(selection) do
+                        augmented[i] = bits
+                    end
+                end
+                augmented[1] = bit.bor(augmented[1] or 0, mask)
+                selection = augmented
+                util._focus_spawn_injected = true
+                util._focus_spawn_window = true
+            end
+            return old_spawn(proxy_self, character, skin_base, clothing_body,
+                clothing_hand, clothing_legs, clothing_feet, starting_skins, selection, ...)
+        end
+    end
+
+    -- 握手 / 读档时把超预算的重点技能从待校验表里剔除（仅客户端 VM）
+    local SkillTreeData = require("skilltreedata")
+    local old_validate = SkillTreeData.ValidateCharacterData
+    function SkillTreeData:ValidateCharacterData(characterprefab, activatedskills, skillxp, ...)
+        local focus = util._focus_skills[characterprefab]
+        if focus ~= nil and type(activatedskills) == "table"
+            and table.count(activatedskills) > self:GetPointsForSkillXP(skillxp or 0) then
+            for skill in pairs(focus) do
+                activatedskills[skill] = nil
+            end
+        end
+        return old_validate(self, characterprefab, activatedskills, skillxp, ...)
+    end
+
+    -- 客户端把重点技能视为已激活（只读镜像，不写技能树数据）
+    local SkillTreeUpdater = require("components/skilltreeupdater")
+    local old_is_activated = SkillTreeUpdater.IsActivated
+    function SkillTreeUpdater:IsActivated(skill, ...)
+        local focus = self.inst ~= nil and util._focus_skills[self.inst.prefab] or nil
+        if focus ~= nil and focus[skill] and util._focus_mirrored_player ~= nil
+            and self.inst == util._focus_mirrored_player
+            and ThePlayer == util._focus_mirrored_player
+            and TheWorld == util._focus_mirrored_world
+            and not util._focus_mirrored_world.ismastersim then
+            return true
+        end
+        return old_is_activated(self, skill, ...)
+    end
+
+    if add_player_postinit ~= nil then
+        add_player_postinit(function(inst)
+            inst:ListenForEvent("skilltreeinitialized_client", function()
+                if inst ~= ThePlayer or util._focus_skills[inst.prefab] == nil then return end
+                -- 选人出生这次握手直接跳过：服务端已有静默技能，点回会干扰造机窗口
+                if util._focus_spawn_window then
+                    util._focus_spawn_window = false
+                    return
+                end
+                util:_RestoreNormalSkills(inst)
+            end)
+        end)
+    end
+
+    if add_prefab_postinit ~= nil then
+        add_prefab_postinit("world", function(world)
+            world:ListenForEvent("playeractivated", function(_, player)
+                if player ~= ThePlayer then return end
+                -- 只有本次选人出生的第一次激活放行镜像；下地 / 上地不再重建
+                if util._focus_spawn_injected and util._focus_skills[player.prefab] ~= nil then
+                    util._focus_mirrored_player, util._focus_mirrored_world = player, world
+                else
+                    util._focus_mirrored_player, util._focus_mirrored_world = nil, nil
+                end
+                util._focus_spawn_injected = false
+            end)
+            world:ListenForEvent("playerdeactivated", function(_, player)
+                if player == util._focus_mirrored_player then
+                    util._focus_mirrored_player, util._focus_mirrored_world = nil, nil
+                end
+                util._focus_spawn_injected = false
+            end)
+        end)
+    end
 end
 
 

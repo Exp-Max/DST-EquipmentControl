@@ -786,12 +786,6 @@ local function AnimationRecordMain(player_main)
                 local preHp = InsightUtil.Get(target) or ShowMeUtil.Get(target)
                 if preHp then
                     target._ec_pre_real_hp = preHp.value
-                    print("[EC-POPUP] _ec_pre_real_hp SET prefab=" .. tostring(target.prefab)
-                        .. " preHp.value=" .. tostring(preHp.value)
-                        .. " src=" .. tostring(InsightUtil.Get(target) and "insight" or (ShowMeUtil.Get(target) and "showme" or "???")))
-                else
-                    print("[EC-POPUP] _ec_pre_real_hp NOT SET prefab=" .. tostring(target.prefab)
-                        .. " (no cached data at attack start)")
                 end
                 player_main._ec_started_attack = true
                 if not target.components.modhealthbar then

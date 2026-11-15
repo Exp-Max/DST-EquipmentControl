@@ -88,7 +88,7 @@ local function IsSuppressed(requester, slot)
     -- 1) 战斗护甲：护甲开关开着且有威胁时，环境衣物让出"护甲实际占据的槽"给护甲/武器；
     --    多格装备栏下衣物/护甲各占独立槽则不冲突，故按槽位感知（见 InventoryUtil:GetEquippedSlotsOf），无默认兜底。
     if rank == 3 and (ae.ARMORHAT == true or ae.ARMORBODY == true) and PlayerUtil:CheckThreats()
-       and InventoryUtil:GetEquippedSlotsOf(function(i) return ItemUtil:IsArmor(i) end)[slot] then
+        and InventoryUtil:GetEquippedSlotsOf(function(i) return ItemUtil:IsArmor(i) end)[slot] then
         return true
     end
     -- 2) 自动光源：PlayerUtil:NeedsLightProtection() 是 autolight 与此处共用的唯一判定。
@@ -111,7 +111,7 @@ local function IsSuppressed(requester, slot)
     -- 3) 自动衣服：下雨需要雨伞（占 HANDS）且衣服开关开着，手杖让位；
     --    按槽位感知：仅当手杖目标槽正被雨具占据时才让位（HANDS 始终共享，多格装备栏不改变）。
     if rank >= 4 and ae.CLOTHINGBODY == true and NeedsRainGear()
-       and InventoryUtil:GetEquippedSlotsOf(function(i) return ItemUtil:IsRainGear(i) end)[slot] then
+        and InventoryUtil:GetEquippedSlotsOf(function(i) return ItemUtil:IsRainGear(i) end)[slot] then
         return true
     end
     -- 4) 槽上已有更高等级装备：仅当该等级的条件仍成立时才算占用，

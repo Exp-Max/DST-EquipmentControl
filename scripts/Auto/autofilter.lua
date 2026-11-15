@@ -1,27 +1,179 @@
-local CraftUtil        = require "util/craftutil"
-local InventoryUtil         = require "util/inventoryutil"
-local ActionUtil            = require "util/actionutil"
-local FileSystem            = require "util/filesystem"
-local Say                   = require "util/say"
-local TintService           = require "util/tintservice"
-local TheInput              = GLOBAL.TheInput
-local MOD_EQUIPMENT_CONTROL = GLOBAL.MOD_EQUIPMENT_CONTROL
-local KeybindService        = MOD_EQUIPMENT_CONTROL.KEYBINDSERVICE
-local EQUIPSLOTS            = GLOBAL.EQUIPSLOTS
-local ACTIONS               = GLOBAL.ACTIONS
-local CanEntitySeeTarget    = GLOBAL.CanEntitySeeTarget
-local TOOLACTIONS           = GLOBAL.TOOLACTIONS
-local BufferedAction        = GLOBAL.BufferedAction
-local TheSim                = GLOBAL.TheSim
-local UpvalueHacker         = require "util/upvaluehacker"
-local PlayerController      = require "components/playercontroller"
-local Namemap               = require "util/blueprint_namemap"
+--============================================================================
+-- 自动过滤 + 自动拾取（统一收归单文件）
+--   · 拾取过滤 / 攻击过滤：两个黑名单集 pickup、attack（prefab→true，黑名单语义：
+--     在集合内 = 拦截：不拾取 / 不攻击；移出 = 恢复）。
+--   · 旧档 mod_equipment_control_pickup_filter.txt / _attack_filter.txt 不再读取，
+--     本文件用全新存档名 autofilter_pickup / autofilter_attack，旧档可直接删除。
+--   · 自动拾取引擎（候选评分 / 替代物 / 肉类优先 / 内置动作屏蔽）：原 filterpickup.lua
+--     整体并入，门控里的"拾取过滤"判定改读本文件 IsPickup()。
+--   · 枚举（仿 Ground Chest）：主动扫附近实体，鼠标无关，替代失效的
+--     GetWorldEntityUnderMouse() 入口。
+--   · HUD（confighud）两个选项【拾取过滤】【攻击过滤】的子面板直接调用本文件的
+--     GetGroundItems / GetNearbyCreatures 列出附近实体，点击即 Toggle*。
+--============================================================================
 
--- Config
+local MOD_EQUIPMENT_CONTROL = GLOBAL.MOD_EQUIPMENT_CONTROL
+local FileSystem            = require "util/filesystem"
+local TintService           = require "util/tintservice"
+local TheSim                = GLOBAL.TheSim
+
+-- 自动拾取引擎依赖
+local CraftUtil        = require "util/craftutil"
+local InventoryUtil    = require "util/inventoryutil"
+local ActionUtil       = require "util/actionutil"
+local Say              = require "util/say"
+local UpvalueHacker    = require "util/upvaluehacker"
+local PlayerController = require "components/playercontroller"
+local Namemap          = require "util/blueprint_namemap"
+
+local KeybindService      = MOD_EQUIPMENT_CONTROL.KEYBINDSERVICE
+local EQUIPSLOTS          = GLOBAL.EQUIPSLOTS
+local ACTIONS             = GLOBAL.ACTIONS
+local CanEntitySeeTarget  = GLOBAL.CanEntitySeeTarget
+local BufferedAction      = GLOBAL.BufferedAction
+
+-------------------------------------------------------------------------------
+-- 黑名单数据（本文件拥有；filterpickup / filterattack 的门控改读这里）
+-------------------------------------------------------------------------------
+local pickup = {}   -- prefab -> true
+local attack = {}   -- prefab -> true（按 prefab 精确匹配，不再走 bird/wall 分组）
+
+local PICKUP_FILE = "autofilter_pickup"
+local ATTACK_FILE = "autofilter_attack"
+
+-------------------------------------------------------------------------------
+-- 存档
+-------------------------------------------------------------------------------
+local function SavePickup()
+    local t = {}
+    for p in pairs(pickup) do t[#t + 1] = p end
+    FileSystem:SaveTableToFile(PICKUP_FILE, t)
+end
+
+local function SaveAttack()
+    local t = {}
+    for p in pairs(attack) do t[#t + 1] = p end
+    FileSystem:SaveTableToFile(ATTACK_FILE, t)
+end
+
+local function TintAllBySet(set)
+    for _, ent in pairs(GLOBAL.Ents) do
+        if ent.prefab ~= nil and set[ent.prefab] == true then
+            TintService:AddColor(ent)
+        end
+    end
+end
+
+-- 拾取过滤：模块加载即读盘（与旧 filterpickup 行为一致）
+FileSystem:LoadTableFromFile(PICKUP_FILE, function(list)
+    for _, p in ipairs(list or {}) do pickup[p] = true end
+    TintAllBySet(pickup)
+end)
+
+-- 攻击过滤：玩家激活时读盘（与旧 filterattack 行为一致）
+local function InitAttack(_, player)
+    if player ~= GLOBAL.ThePlayer then return end
+    FileSystem:LoadTableFromFile(ATTACK_FILE, function(list)
+        for _, p in ipairs(list or {}) do attack[p] = true end
+        TintAllBySet(attack)
+    end)
+end
+AddPrefabPostInit("world", function(inst)
+    inst:ListenForEvent("playeractivated", InitAttack, GLOBAL.TheWorld)
+end)
+
+-------------------------------------------------------------------------------
+-- 染色：新生成实体自动按集合染色（红色标记）
+-------------------------------------------------------------------------------
+AddPrefabPostInitAny(TintService:MakeTintIfFiltered(function(inst)
+    return inst ~= nil and inst.prefab ~= nil and pickup[inst.prefab] == true
+end))
+AddPrefabPostInitAny(TintService:MakeTintIfFiltered(function(inst)
+    return inst ~= nil and inst.prefab ~= nil and attack[inst.prefab] == true
+end))
+
+-------------------------------------------------------------------------------
+-- 查询 / 切换（供 HUD 调用）
+-------------------------------------------------------------------------------
+local function IsPickup(prefab) return pickup[prefab] == true end
+local function IsAttack(prefab) return attack[prefab] == true end
+
+local function TogglePickup(prefab)
+    if prefab == nil then return end
+    if pickup[prefab] then pickup[prefab] = nil else pickup[prefab] = true end
+    SavePickup()
+    TintService:TintAllByPrefab(prefab, pickup[prefab] == true)
+end
+
+local function ToggleAttack(prefab)
+    if prefab == nil then return end
+    if attack[prefab] then attack[prefab] = nil else attack[prefab] = true end
+    SaveAttack()
+    TintService:TintAllByPrefab(prefab, attack[prefab] == true)
+end
+
+-------------------------------------------------------------------------------
+-- 攻击门控：复刻旧 filterattack 的 combat:IsAlly 钩子（数据改读 attack 集）
+-------------------------------------------------------------------------------
+AddComponentPostInit("combat", function(self, inst)
+    if not inst:HasTag("player") then return end
+    local OldIsAlly = self.IsAlly
+    function self:IsAlly(guy, ...)
+        return (guy ~= nil and attack[guy.prefab] == true) or OldIsAlly(self, guy, ...)
+    end
+end)
+
+-------------------------------------------------------------------------------
+-- 枚举（鼠标无关，替代失效的 GetWorldEntityUnderMouse 入口）
+-------------------------------------------------------------------------------
+local PICKUP_EXCLUDE = {"FX", "NOCLICK", "DECOR", "INLIMBO", "catchable", "mineactive", "intense"}
+local ATTACK_EXCLUDE = {"FX", "NOCLICK", "INLIMBO", "player"}
+
+local function GetGroundItems(dist)
+    local player = GLOBAL.ThePlayer
+    if player == nil or player.Transform == nil then return {} end
+    local x, y, z = player.Transform:GetWorldPosition()
+    local ents = TheSim:FindEntities(x, y, z, dist, {"_inventoryitem"}, PICKUP_EXCLUDE)
+    local seen, result = {}, {}
+    for _, ent in ipairs(ents) do
+        if ent.replica ~= nil and ent.replica.inventoryitem ~= nil
+            and ent.replica.inventoryitem:CanBePickedUp(player) then
+            local p = ent.prefab
+            if p ~= nil and not seen[p] then
+                seen[p] = true
+                table.insert(result, { prefab = p, name = ent:GetBasicDisplayName() or p })
+            end
+        end
+    end
+    return result
+end
+
+local function GetNearbyCreatures(dist)
+    local player = GLOBAL.ThePlayer
+    if player == nil or player.Transform == nil then return {} end
+    local x, y, z = player.Transform:GetWorldPosition()
+    local ents = TheSim:FindEntities(x, y, z, dist, {"_health"}, ATTACK_EXCLUDE)
+    local seen, result = {}, {}
+    for _, ent in ipairs(ents) do
+        if ent ~= player and ent.replica ~= nil and ent.replica.health ~= nil
+            and not ent:HasTag("player") then
+            local p = ent.prefab
+            if p ~= nil and not seen[p] then
+                seen[p] = true
+                table.insert(result, { prefab = p, name = ent:GetBasicDisplayName() or p })
+            end
+        end
+    end
+    return result
+end
+
+-------------------------------------------------------------------------------
+-- 自动拾取引擎（原 filterpickup.lua 整体并入）
+-------------------------------------------------------------------------------
 local PRIORITIZE_VALUABLE    = MOD_EQUIPMENT_CONTROL.CONFIG.PRIOTIZE_VALUABLE_ITEMS
 local IGNORE_KNOWN_BLUEPRINT = MOD_EQUIPMENT_CONTROL.CONFIG.IGNORE_KNOWN_BLUEPRINT
 local MEAT_MODE              = MOD_EQUIPMENT_CONTROL.CONFIG.MEAT_PRIORITIZATION_MODE
-local Filter_File        = "mod_equipment_control_pickup_filter.txt"
+
 local PrioritizedPickups = {
     greengem                        = .5,  --绿宝石
     yellowgem                       = .45, --黄宝石
@@ -49,31 +201,6 @@ local PrioritizedPickups = {
     ["Strident Trident Blueprint"]  = 3    --刺耳三叉戟蓝图
 }
 
--- Logic
-local PickupFilter = {prefabs = {}}
-
-local function SavePickupFilter()
-    local list = {}
-    for p in pairs(PickupFilter.prefabs) do
-        table.insert(list, p)
-    end
-    FileSystem:SaveTableToFile(Filter_File, list)
-end
-
-local function LoadPickupFilter(onLoaded)
-    FileSystem:LoadTableFromFile(
-        Filter_File,
-        function(list)
-            for _, p in ipairs(list or {}) do
-                PickupFilter.prefabs[p] = true
-            end
-            if onLoaded then
-                onLoaded()
-            end
-        end
-    )
-end
-
 local function KnowsBlueprint(bp)
     if not bp or bp.prefab ~= "blueprint" then
         return false
@@ -91,7 +218,7 @@ local function IsMeat(ent)
 end
 
 local function Score(ent)
-    if PickupFilter.prefabs[ent.prefab] then
+    if IsPickup(ent.prefab) then
         return -math.huge
     end
 
@@ -119,37 +246,13 @@ local function Score(ent)
     return 0
 end
 
-local function TintIfFiltered(inst)
-    -- 没有任何过滤项时直接返回：AddPrefabPostInitAny 对每个生成的实体都会回调，
-    -- 空集合下本来就是空操作，短路掉可省掉实体的字段访问
-    if next(PickupFilter.prefabs) == nil then
-        return
-    end
-    if inst and inst.AnimState and PickupFilter.prefabs[inst.prefab] then
-        TintService:AddColor(inst)
-    end
-end
-
--- 拾取过滤默认加载：功能开关入口统一收归 confighud，不再受 modinfo 门控
-LoadPickupFilter(
-    function()
-        for _, ent in pairs(GLOBAL.Ents) do
-            if PickupFilter.prefabs[ent.prefab] then
-                TintService:AddColor(ent)
-            end
-        end
-    end
-)
-
-AddPrefabPostInitAny(TintIfFiltered)
-
 -- =========================================================================
 -- 内置动作屏蔽（prefab 级，无需按键添加）
 -- -------------------------------------------------------------------------
 -- 走近 假人/原型机/仓储机器人/锯片/花 时按动作键(空格)常会误触发互动；这里在
 -- actionutil 的「动作屏蔽」通道（通道 H）上按 prefab/标签 注册规则，命中即抑制该动作，
 -- 动作键改为无作为，仍可主动点击触发。
--- 与用户手动拾取黑名单(PickupFilter)互补：后者按实体实例、按键添加，这里是固定规则。
+-- 与用户手动拾取黑名单(pickup)互补：后者按 prefab、点击添加，这里是固定规则。
 -- 开销极低：只在官方算完动作后做一次命中判断。
 -- 移植自 Lazy Controls 的 actions_filter（workshop-2111412487），但改用更稳健的
 -- "返回后抑制"而非 upvalue 改写 GetActionButtonAction / 删 COMPONENT_ACTIONS.SCENE。
@@ -185,8 +288,8 @@ local ACTIONS_BLOCK_RULES = {
 }
 
 local function RegisterActionsBlock(inst)
-    if inst._ec_filterpickup_block_registered then return end
-    inst._ec_filterpickup_block_registered = true
+    if inst._ec_autofilter_block_registered then return end
+    inst._ec_autofilter_block_registered = true
     for _, rule in ipairs(ACTIONS_BLOCK_RULES) do
         ActionUtil:BlockAction(inst, rule.action, {
             sources      = { "button" },
@@ -237,7 +340,7 @@ local function GetScoredPickups(x, y, z, direct)
     return scored
 end
 
-AddClassPostConstruct("components/playercontroller",function(self)
+AddClassPostConstruct("components/playercontroller", function(self)
     if self.inst ~= GLOBAL.ThePlayer then
         return
     end
@@ -251,7 +354,7 @@ AddClassPostConstruct("components/playercontroller",function(self)
     function self:GetActionButtonAction(force_target, ...)
         local act = _orig(self, force_target, ...)
         if ActionUtil:IsValidBufferedAction(act) and (act.action == ACTIONS.PICK or act.action == ACTIONS.PICKUP) and
-                ((PickupFilter.prefabs[act.target.prefab]) or (IsMeat(act.target) and MEAT_MODE == "IGNORE")) then
+                ((IsPickup(act.target.prefab)) or (IsMeat(act.target) and MEAT_MODE == "IGNORE")) then
             local tool = InventoryUtil:GetEquippedItem(EQUIPSLOTS.HANDS)
 
             local x, y, z = self.inst.Transform:GetWorldPosition()
@@ -262,7 +365,7 @@ AddClassPostConstruct("components/playercontroller",function(self)
                 -- 缓存窗口内实体可能已被拾取/移除，先校验有效性
                 if entry.ent:IsValid()
                     and entry.score ~= -math.huge
-                    and not PickupFilter.prefabs[entry.ent.prefab]
+                    and not IsPickup(entry.ent.prefab)
                     and CanEntitySeeTarget(self.inst, entry.ent) then
                     local a = GetPickupAction(self, entry.ent, tool)
                     if a and (a == ACTIONS.PICK or a == ACTIONS.PICKUP) then
@@ -283,35 +386,6 @@ AddClassPostConstruct("components/playercontroller",function(self)
         end
         return act
     end
-end)
-
-local function CanBePickedUp(ent)
-    return ent and ent.replica.inventoryitem and ent.replica.inventoryitem:CanBePickedUp() or
-        ent and ent:HasTag("pickable")
-end
-
-local function AddToFilter(prefab)
-    PickupFilter.prefabs[prefab] = not PickupFilter.prefabs[prefab] or nil
-    SavePickupFilter()
-    return PickupFilter.prefabs[prefab]
-end
-
-KeybindService:AddKey("PICKUP_FILTER",function()
-    local ent = TheInput:GetWorldEntityUnderMouse()
-    if not CanBePickedUp(ent) then
-        Say(MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS.CANNOT_FILTER)
-        return
-    end
-
-    local added = AddToFilter(ent.prefab)
-    local label = ent.name or ent.prefab
-
-    Say(
-        added and string.format(MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS.FILTER_ADD, label) or
-            string.format(MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS.FILTER_REMOVE, label)
-    )
-
-    TintService:TintAllByPrefab(ent.prefab, added and true or false)
 end)
 
 local meatModes = {"DISABLED", "FIRST", "LAST", "IGNORE"}
@@ -336,12 +410,24 @@ if MEAT_MODE ~= meatModes[currentMeatPrioritizationMode] then
     SetMeatModeByIndex(1)
 end
 
-KeybindService:AddKey("MEAT_PRIORITIZATION_MODE",function()
+KeybindService:AddKey("MEAT_PRIORITIZATION_MODE", function()
     local nextIdx = currentMeatPrioritizationMode % #meatModes + 1
     SetMeatModeByIndex(nextIdx)
 
     Say(string.format(MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS.MEAT_MODE, MEAT_MODE))
 end)
+
+-------------------------------------------------------------------------------
+-- 对外挂载
+-------------------------------------------------------------------------------
+MOD_EQUIPMENT_CONTROL.AUTOFILTER = {
+    IsPickup           = IsPickup,
+    TogglePickup       = TogglePickup,
+    IsAttack           = IsAttack,
+    ToggleAttack       = ToggleAttack,
+    GetGroundItems     = GetGroundItems,
+    GetNearbyCreatures = GetNearbyCreatures,
+}
 
 -- 暴露肉类优先模式，供 confighud 的"肉类优先"按钮显示当前档位
 MOD_EQUIPMENT_CONTROL.GetMeatMode = function()

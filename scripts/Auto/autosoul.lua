@@ -218,7 +218,6 @@ local function ToggleAutoFixJar(player)
     auto_fix_jar = not auto_fix_jar
     local prompts = MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS
     local msg = auto_fix_jar and prompts.AUTO_SOUL_FIX_JAR_ON or prompts.AUTO_SOUL_FIX_JAR_OFF
-    print("[EC][AutoSoul] " .. msg)
     Say(msg)
     if auto_fix_jar then
         auto_fix_task = player:DoPeriodicTask(0.5, function() FixNosouljarSouls(player) end)

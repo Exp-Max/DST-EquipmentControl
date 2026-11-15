@@ -1,5 +1,5 @@
 -- 染色服务
--- 统一 filterattack / filterpickup 的红色染色逻辑
+-- 统一 autofilter 的红色染色逻辑（拾取 / 攻击过滤）
 -- 用于标记被过滤的实体
 
 local TintService = {}

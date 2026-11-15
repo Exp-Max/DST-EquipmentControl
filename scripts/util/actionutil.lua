@@ -1,5 +1,5 @@
 -- 动作工具统一层 — 只做「包装 + 分发」，业务决策全部由注册回调负责。
--- 使用者：quickactions / quickdeploy / autotool / autocane / automedal / telepoof / gridalign / filterpickup。
+-- 使用者：quickactions / quickdeploy / autotool / autocane / automedal / telepoof / gridalign / autofilter。
 --
 -- 必须 modimport 加载（见 modmain.lua），不要直接 require：文件内使用 AddComponentPostInit 等
 -- mod 专属 API，而 require 环境是游戏全局表、strict.lua 下这些 mod 全局未声明，加载期即报错。

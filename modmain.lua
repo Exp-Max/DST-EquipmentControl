@@ -192,8 +192,7 @@ end
 -- 始终加载模块（Init 函数列表 + 副作用文件）
 -- 原 Overrides 模块：不再通过 modinfo 门控，始终加载，由 confighud 动态开关控制
 modimport("scripts/Auto/mousethrough")
-modimport("scripts/Auto/filterattack")
-modimport("scripts/Auto/filterpickup")
+modimport("scripts/Auto/autofilter")
 modimport("scripts/Auto/autodrone")
 modimport("scripts/Auto/autocook")
 MOD_EQUIPMENT_CONTROL.AutoInits = {}

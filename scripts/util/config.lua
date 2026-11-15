@@ -89,6 +89,10 @@ local CONFIG_DEFAULTS = {
     MEAT_PRIORITIZATION_MODE    = "DISABLED",
     ACTIONS_BLOCK               = true,
 
+    -- 自动过滤（拾取 / 攻击）扫描范围（HUD 滑条控制，单位：游戏内距离）
+    PICKUP_FILTER_RANGE         = 30,
+    ATTACK_FILTER_RANGE         = 30,
+
     -- 传送
     TELEPOOF_DISABLED           = false,
     TELEPOOF_HOVER              = false,

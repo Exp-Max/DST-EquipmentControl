@@ -14,19 +14,60 @@ local BG_COLOUR = { 19/255, 18/255, 18/255, 1 }
 local BORDER_COLOUR = { 0, 0, 0, 1 }
 local PENALTY_COLOUR = { 89/255, 89/255, 89/255, .8 }
 
+-- optional = true：无数值时整行收起，不占布局位置（护盾 / WX-78 电路）
 local BAR_CONFIGS = {
     health      = { colour = { 179/255, 26/255, 0, 1 },           index = 0, height = 3 },
     sanity      = { colour = { 232/255, 122/255, 15/255, 1 },      index = 1, height = 3 },
     hunger      = { colour = { 242/255, 230/255, 153/255, 1 },     index = 2, height = 3 },
-    shield      = { colour = { 51/255, 153/255, 1, 1 },            index = 3, height = 3 },
+    shield      = { colour = { 51/255, 153/255, 1, 1 },            index = 3, height = 3, optional = true },
     wereness    = { colour = { 120/255, 72/255, 28/255, 1 },       index = 4, height = 3 },
     mightiness  = { colour = { 200/255, 40/255, 40/255, 1 },       index = 5, height = 3 },
     inspiration = { colour = { 240/255, 210/255, 50/255, 1 },      index = 6, height = 3 },
     abigail     = { colour = { 35/255, 152/255, 156/255, 1 },      index = 7, height = 3 },
+    -- WX-78 电路：晕眩累积、声波冷却、格挡冷却
+    spin        = { colour = { 179/255, 125/255, 51/255, 1 },      index = 8, height = 3, optional = true },
+    screech     = { colour = { 153/255, 102/255, 235/255, 1 },     index = 9, height = 3, optional = true },
+    shielding   = { colour = { 115/255, 217/255, 140/255, 1 },     index = 10, height = 3, optional = true },
 }
 
 local SANITY_NORMAL_TINT = { 232/255, 122/255, 15/255, 1 }
 local SANITY_LUNACY_TINT  = { 191/255, 232/255, 240/255, 1 }
+
+-- ============================================================
+-- WX-78 电路数据
+-- 晕眩累积的权威值在服务端 inst.sg.mem.wx_spin_buildup，客户端读不到；
+-- 官方 wx78_common.lua 的 DizzyUpdate 会先除以当前上限，再同步成 0~6 档的
+-- dizzylevel netvar。直接显示这个比例，就不用在客户端复刻 CalcMaxDizzy：
+-- 不管上限是 1 个 spin 电路的 8 秒、2 个的 12 秒，还是技能树多开电路槽
+-- 带来的变化，条都自动跟着变。
+-- 技能冷却来自双边组件 wx78_abilitycooldowns（wx78.lua 在 common 段挂载）。
+-- ============================================================
+local DIZZY_LEVELS = 6 -- wx78_common.lua: SetDizzyLevel(inst, math.floor(dizzy * 6))
+
+local function GetModuleCount(inst, name)
+    if inst.GetModuleTypeCount ~= nil then
+        return inst:GetModuleTypeCount(name)
+    end
+    local classified = inst.wx78_classified
+    if classified ~= nil and classified.GetModuleTypeCount ~= nil then
+        return classified:GetModuleTypeCount(name)
+    end
+    return 0
+end
+
+local function HasModule(inst, name)
+    return inst ~= nil and inst:IsValid() and GetModuleCount(inst, name) > 0
+end
+
+local function GetCooldownLeft(inst, ability, duration)
+    local components = inst.components
+    local cooldowns = components ~= nil and components.wx78_abilitycooldowns or nil
+    if cooldowns == nil or not cooldowns:IsInCooldown(ability) then
+        return 0
+    end
+    local percent = cooldowns:GetAbilityCooldownPercent(ability) or 0
+    return math.max(0, math.min(1, percent)) * duration
+end
 
 local function ShowStatPopup(value, size, pos, colour, font)
     if not ThePlayer or not ThePlayer.HUD or not ThePlayer.HUD.popupstats_root then
@@ -109,6 +150,7 @@ local PlayerStatusBars = Class(Widget, function(self, owner)
         self:_OnSanityDirty()
         self:_RefreshShield()
         self:_OnAbigailInit()
+        self:_RefreshWx78Bars()
     end)
 end)
 
@@ -190,13 +232,51 @@ end
 
 function PlayerStatusBars:_RefreshShield()
     if self._ghost then return end
-    local current = PlayerUtil:GetShield()
-    local max = PlayerUtil:GetMaxShield()
-    if max > 0 then
-        self:SetBarValue("shield", current, max)
-    else
-        self:SetBarValue("shield", 0, 0)
+    -- shield 是 optional 条，护盾为 0 时 SetBarValue 会把整行收起
+    self:SetBarValue("shield", PlayerUtil:GetShield(), PlayerUtil:GetMaxShield())
+end
+
+-- 三条电路状态，统一走状态条系统的 SetBarValue
+function PlayerStatusBars:_RefreshWx78Bars()
+    local inst = self.owner
+    if self._ghost or inst == nil or not inst:IsValid() or inst.prefab ~= "wx78" then
+        self:_HideWx78Bars()
+        return
     end
+
+    -- 晕眩累积：直接显示官方同步的比例，不受上限变化影响
+    if HasModule(inst, "spin") then
+        local level = inst.dizzylevel ~= nil and inst.dizzylevel:value() or 0
+        self:SetBarValue("spin", level, DIZZY_LEVELS,
+            string.format("%d%%", math.floor(level / DIZZY_LEVELS * 100 + 0.5)))
+    else
+        self:SetBarValue("spin", 0, 0)
+    end
+
+    -- 声波 / 格挡冷却：显示剩余秒数，就绪时整行收起
+    if HasModule(inst, "screech") then
+        local total = TUNING.WX78_SCREECH_COOLDOWN
+        local left = GetCooldownLeft(inst, "screech", total)
+        self:SetBarValue("screech", left, total,
+            string.format("%.0f / %d", left, total))
+    else
+        self:SetBarValue("screech", 0, 0)
+    end
+
+    if HasModule(inst, "shielding") then
+        local total = TUNING.WX78_SHIELDING_COOLDOWN
+        local left = GetCooldownLeft(inst, "shielding", total)
+        self:SetBarValue("shielding", left, total,
+            string.format("%.0f / %d", left, total))
+    else
+        self:SetBarValue("shielding", 0, 0)
+    end
+end
+
+function PlayerStatusBars:_HideWx78Bars()
+    self:SetBarValue("spin", 0, 0)
+    self:SetBarValue("screech", 0, 0)
+    self:SetBarValue("shielding", 0, 0)
 end
 
 function PlayerStatusBars:_OnWerenessDelta(data)
@@ -270,6 +350,8 @@ end
 function PlayerStatusBars:_OnBecameGhost()
     self._ghost = true
     self:SetAllVisible(false)
+    self._wx78_shown = false
+    self:_HideWx78Bars()
     self._prev_health = nil
     self._prev_hunger = nil
     self._prev_sanity = nil
@@ -295,6 +377,7 @@ function PlayerStatusBars:_OnRespawned()
     self:_OnWerenessDelta(nil)
     self:_OnMightinessDelta(nil)
     self:_OnInspirationDelta(nil)
+    self:_RefreshWx78Bars()
 end
 
 function PlayerStatusBars:Relayout()
@@ -359,23 +442,39 @@ function PlayerStatusBars:OnUpdate(dt)
     if not self.owner:IsValid() then return end
     local x, y = TheSim:GetScreenPos(self.owner.Transform:GetWorldPosition())
     self:SetPosition(x - (BAR_W * 0.5 + OUTER_BORDER), y + 100, 0)
+
+    -- 电路条复用本 Widget 已有的更新循环，不另起定时任务；冷却进度没有脏事件可用
+    if self.owner.prefab == "wx78" and not self._ghost then
+        self._wx78_shown = true
+        self:_RefreshWx78Bars()
+    elseif self._wx78_shown then
+        self._wx78_shown = false
+        self:_HideWx78Bars()
+    end
 end
 
-function PlayerStatusBars:SetBarValue(name, current, max_value)
+function PlayerStatusBars:SetBarValue(name, current, max_value, label)
     local bar = self.bars[name]
     if not bar then return end
 
-    if max_value > 0 and not self.enabled[name] then
+    local show = current > 0 and max_value > 0
+    -- optional 条（护盾 / 电路）无数值时整行收起，其余条保持原有行为
+    if BAR_CONFIGS[name].optional then
+        if show ~= self.enabled[name] then
+            self.enabled[name] = show
+            self:Relayout()
+        end
+    elseif max_value > 0 and not self.enabled[name] then
         self.enabled[name] = true
         self:Relayout()
     end
 
-    if current > 0 and max_value > 0 then
+    if show then
         local fill_px = FILL_W * current / max_value
         self.fill_widths[name] = fill_px
         bar.fill:SetSize(fill_px, bar._h)
         bar.fill:Show()
-        bar.label:SetString(string.format("%d / %d", math.floor(current), max_value))
+        bar.label:SetString(label or string.format("%d / %d", math.floor(current), max_value))
         bar.label:Show()
         self.visible[name] = true
     else

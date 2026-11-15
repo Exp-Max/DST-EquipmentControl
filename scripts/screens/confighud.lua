@@ -189,11 +189,49 @@ end
 --------------------------------------------------------------------------------
 local FEATURES = {
     { conf = "PICKUP_FILTER", label = "拾取过滤", icon = "backpack",
-        hint = "悬停目标后点此，加入/移出过滤",
-        sub = { { type = "action", label = "加入/移出悬停目标", trigger = true } } },
+        hint = "列出附近地面物品，点击加入/移出拾取过滤",
+        sub = function()
+            local MEC = MOD_EQUIPMENT_CONTROL
+            local dist = MEC.CONFIG.PICKUP_FILTER_RANGE or 30
+            local items = {}
+            for _, it in ipairs(MEC.AUTOFILTER.GetGroundItems(dist) or {}) do
+                table.insert(items, {
+                    type    = "toggle",
+                    label   = it.name,
+                    icon    = it.prefab,
+                    get_on  = function() return MEC.AUTOFILTER.IsPickup(it.prefab) end,
+                    onclick = function() MEC.AUTOFILTER.TogglePickup(it.prefab) end,
+                })
+            end
+            table.insert(items, {
+                type = "slider", label = "扫描范围", value_key = "PICKUP_FILTER_RANGE",
+                min = 5, max = 80, step = 5,
+                label_format = function(v) return string.format("%d", v) end,
+            })
+            return items
+        end },
     { conf = "ATTACK_FILTER", label = "攻击过滤", icon = "spear",
-        hint = "悬停目标后点此，加入/移出过滤",
-        sub = { { type = "action", label = "加入/移出悬停目标", trigger = true } } },
+        hint = "列出附近可攻击生物，点击加入/移出攻击过滤",
+        sub = function()
+            local MEC = MOD_EQUIPMENT_CONTROL
+            local dist = MEC.CONFIG.ATTACK_FILTER_RANGE or 30
+            local items = {}
+            for _, it in ipairs(MEC.AUTOFILTER.GetNearbyCreatures(dist) or {}) do
+                table.insert(items, {
+                    type    = "toggle",
+                    label   = it.name,
+                    icon    = it.prefab,
+                    get_on  = function() return MEC.AUTOFILTER.IsAttack(it.prefab) end,
+                    onclick = function() MEC.AUTOFILTER.ToggleAttack(it.prefab) end,
+                })
+            end
+            table.insert(items, {
+                type = "slider", label = "扫描范围", value_key = "ATTACK_FILTER_RANGE",
+                min = 5, max = 80, step = 5,
+                label_format = function(v) return string.format("%d", v) end,
+            })
+            return items
+        end },
     -- 排序：物品栏 / 背包 / 全部 / 箱子 合成一个分类，四个子按钮各自带 conf
     -- （默认 conf 只是分类的"主按钮"，真正点击走子项自己的 conf）
     { conf = "SORT_INVENTORY", label = "排序", icon = "treasurechest",
@@ -618,7 +656,8 @@ function ConfigHUD:ShowSubPanel(feature)
     self.detail_label:SetString(feature.label or "")
     self.detail_hint:SetString(feature.hint or "")
 
-    local sub = feature.sub
+    local sub = (type(feature.sub) == "function") and feature.sub()
+        or (type(feature.sub) == "table" and feature.sub)
         or (feature.get_state and { { type = "toggle", label = "启用状态", get_state = true } })
         or {}
 
@@ -637,11 +676,19 @@ function ConfigHUD:ShowSubPanel(feature)
                 atlas, tex = ic[1], ic[2]     -- 不在物品图集里的，直接指定图集
             else
                 tex = tostring(ic) .. ".tex"
-                atlas = GetInventoryItemAtlas(tex)   -- 官方查图集，缺图直接报错，便于定位
+                local ok, a = pcall(GetInventoryItemAtlas, tex)
+                atlas = ok and a or nil
+                if atlas == nil then
+                    -- 动态格（生物 / mod 物品可能无 inventory 图）回落到所属功能的图标
+                    local ftex = tostring(feature.icon) .. ".tex"
+                    local ok2, fa = pcall(GetInventoryItemAtlas, ftex)
+                    atlas = ok2 and fa or nil
+                    tex = ftex
+                end
             end
 
-            local get_on = nil
-            if it.type == "toggle" then
+            local get_on = it.get_on
+            if get_on == nil and it.type == "toggle" then
                 if it.filter_key then
                     get_on = function()
                         return MOD_EQUIPMENT_CONTROL.IsFilterRemoved(it.filter_key)
@@ -657,27 +704,29 @@ function ConfigHUD:ShowSubPanel(feature)
                 end
             end
 
-            local onclick = nil
-            if it.type == "action" then
-                -- 优先使用直接 fn 回调，否则通过 KeybindService 触发
-                if it.fn then
-                    onclick = it.fn
-                else
-                    onclick = function()
-                        MOD_EQUIPMENT_CONTROL.KEYBINDSERVICE:Trigger(it.conf or feature.conf)
+            local onclick = it.onclick
+            if onclick == nil then
+                if it.type == "action" then
+                    -- 优先使用直接 fn 回调，否则通过 KeybindService 触发
+                    if it.fn then
+                        onclick = it.fn
+                    else
+                        onclick = function()
+                            MOD_EQUIPMENT_CONTROL.KEYBINDSERVICE:Trigger(it.conf or feature.conf)
+                        end
                     end
-                end
-            elseif it.type == "toggle" then
-                onclick = function()
-                    if it.filter_key then
-                        MOD_EQUIPMENT_CONTROL.SetFilterRemoved(it.filter_key, not MOD_EQUIPMENT_CONTROL.IsFilterRemoved(it.filter_key))
-                    elseif it.config_key then
-                        MOD_EQUIPMENT_CONTROL.CONFIG[it.config_key] = not MOD_EQUIPMENT_CONTROL.CONFIG[it.config_key]
-                        if MOD_EQUIPMENT_CONTROL.ConfigSave then MOD_EQUIPMENT_CONTROL.ConfigSave() end   -- 即时落盘，保证持久化
-                        -- 可选：翻转后的副作用刷新（如几何对齐需重建对齐动作集 / 插撤官方网格档位）
-                        if it.on_toggle then it.on_toggle() end
-                    elseif feature.get_state then
-                        MOD_EQUIPMENT_CONTROL.KEYBINDSERVICE:Trigger(feature.conf)
+                elseif it.type == "toggle" then
+                    onclick = function()
+                        if it.filter_key then
+                            MOD_EQUIPMENT_CONTROL.SetFilterRemoved(it.filter_key, not MOD_EQUIPMENT_CONTROL.IsFilterRemoved(it.filter_key))
+                        elseif it.config_key then
+                            MOD_EQUIPMENT_CONTROL.CONFIG[it.config_key] = not MOD_EQUIPMENT_CONTROL.CONFIG[it.config_key]
+                            if MOD_EQUIPMENT_CONTROL.ConfigSave then MOD_EQUIPMENT_CONTROL.ConfigSave() end   -- 即时落盘，保证持久化
+                            -- 可选：翻转后的副作用刷新（如几何对齐需重建对齐动作集 / 插撤官方网格档位）
+                            if it.on_toggle then it.on_toggle() end
+                        elseif feature.get_state then
+                            MOD_EQUIPMENT_CONTROL.KEYBINDSERVICE:Trigger(feature.conf)
+                        end
                     end
                 end
             end
