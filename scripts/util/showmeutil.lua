@@ -266,6 +266,21 @@ function ShowMeUtil.GetField(inst, key)
     end
 end
 
+-- 容器内容计数：Show Me 只下发「有哪些 prefab」，数量一律按 1 计。
+-- → { [prefab] = 1 }，无数据或空容器返回 nil。
+function ShowMeUtil.GetContainerCounts(inst)
+    if inst == nil then return nil end
+    local t = inst.ShowMe_chest_table
+    if t == nil then return nil end
+
+    local counts = {}
+    for prefab in pairs(t) do
+        counts[prefab] = 1
+    end
+    if next(counts) == nil then return nil end
+    return counts
+end
+
 -- 容器内容检查：实体是否被 Show Me 标记为含有指定 prefab。
 -- Show Me 模组在实体上直接挂 ShowMe_chest_table（按 prefab 名索引），此处只读这张表，
 -- 不依赖本工具解析的血量缓存。prefab 可为字符串或带 .prefab 的实体。

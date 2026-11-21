@@ -2,13 +2,22 @@ local Widget = require "widgets/widget"
 local Image = require "widgets/image"
 local Text = require "widgets/text"
 local PlayerUtil = require "util/playerutil"
+local CameraUtil = require "util/camerautil"
 
-local WHITE_ATLAS = "images/ui.xml"
-local WHITE_TEX = "white.tex"
-
-local BAR_W = 180
+local BAR_W = 270
 local OUTER_BORDER = 3
 local FILL_W = BAR_W
+
+-- 默认镜头距离下，角色头顶相对脚底的屏幕高度（逻辑像素）。
+-- 整叠状态条的底边 = 头顶高度，向上延伸 total_h，始终不遮住身体。
+-- BASE_DIST 与 CameraUtil.GetDistance 的兜底值一致（官方 followcamera.lua:35）。
+local BASE_DIST = 30
+local HEAD_LIFT = 128
+
+-- 扫描仪跟随条：贴在扫描仪上方的抬高量与单行高度（逻辑像素，抬高随距离反比缩放）。
+-- 扫描时扫描仪处于飞行状态、位置较高，抬高需高过它；默认镜头下 = 180 * (30/dist)。
+local ENTITY_LIFT = 180
+local BAR_H_ENTITY = 5 -- 与玩家条行高一致
 
 local BG_COLOUR = { 19/255, 18/255, 18/255, 1 }
 local BORDER_COLOUR = { 0, 0, 0, 1 }
@@ -16,22 +25,26 @@ local PENALTY_COLOUR = { 89/255, 89/255, 89/255, .8 }
 
 -- optional = true：无数值时整行收起，不占布局位置（护盾 / WX-78 电路）
 local BAR_CONFIGS = {
-    health      = { colour = { 179/255, 26/255, 0, 1 },           index = 0, height = 3 },
-    sanity      = { colour = { 232/255, 122/255, 15/255, 1 },      index = 1, height = 3 },
-    hunger      = { colour = { 242/255, 230/255, 153/255, 1 },     index = 2, height = 3 },
-    shield      = { colour = { 51/255, 153/255, 1, 1 },            index = 3, height = 3, optional = true },
-    wereness    = { colour = { 120/255, 72/255, 28/255, 1 },       index = 4, height = 3 },
-    mightiness  = { colour = { 200/255, 40/255, 40/255, 1 },       index = 5, height = 3 },
-    inspiration = { colour = { 240/255, 210/255, 50/255, 1 },      index = 6, height = 3 },
-    abigail     = { colour = { 35/255, 152/255, 156/255, 1 },      index = 7, height = 3 },
+    health      = { colour = { 179/255, 26/255, 0, 1 },            index = 0, height = 5 },
+    sanity      = { colour = { 232/255, 122/255, 15/255, 1 },      index = 1, height = 5 },
+    hunger      = { colour = { 242/255, 230/255, 153/255, 1 },     index = 2, height = 5 },
+    shield      = { colour = { 51/255, 153/255, 1, 1 },            index = 3, height = 5, optional = true },
+    wereness    = { colour = { 120/255, 72/255, 28/255, 1 },       index = 4, height = 5 },
+    mightiness  = { colour = { 200/255, 40/255, 40/255, 1 },       index = 5, height = 5 },
+    inspiration = { colour = { 240/255, 210/255, 50/255, 1 },      index = 6, height = 5 },
+    abigail     = { colour = { 35/255, 152/255, 156/255, 1 },      index = 7, height = 5 },
+    woby        = { colour = { 120/255, 180/255, 90/255, 1 },      index = 8, height = 5 },
     -- WX-78 电路：晕眩累积、声波冷却、格挡冷却
-    spin        = { colour = { 179/255, 125/255, 51/255, 1 },      index = 8, height = 3, optional = true },
-    screech     = { colour = { 153/255, 102/255, 235/255, 1 },     index = 9, height = 3, optional = true },
-    shielding   = { colour = { 115/255, 217/255, 140/255, 1 },     index = 10, height = 3, optional = true },
+    spin        = { colour = { 179/255, 125/255, 51/255, 1 },      index = 9, height = 5, optional = true },
+    screech     = { colour = { 153/255, 102/255, 235/255, 1 },      index = 10, height = 5, optional = true },
+    shielding   = { colour = { 115/255, 217/255, 140/255, 1 },     index = 11, height = 5, optional = true },
 }
 
 local SANITY_NORMAL_TINT = { 232/255, 122/255, 15/255, 1 }
 local SANITY_LUNACY_TINT  = { 191/255, 232/255, 240/255, 1 }
+
+-- 扫描条颜色（沃比颜色已内联进 BAR_CONFIGS）。
+local SCAN_COLOUR = { 90/255, 180/255, 235/255, 1 }
 
 -- ============================================================
 -- WX-78 电路数据
@@ -81,23 +94,62 @@ local function ShowStatPopup(value, size, pos, colour, font)
     end
 end
 
-local function CreateBar(self, name, colour, height, row_y)
+--------------------------------------------------------------------------------
+-- 公共显示层：玩家状态条与扫描条共用的构造 / 布局 / 设值 / 定位 / 显隐。
+-- 各子类只负责自己的数据源与事件（见下方 PlayerStatusBars / ScanBar）。
+--------------------------------------------------------------------------------
+local StatusBarsBase = Class(Widget, function(self, name, owner, configs, lift)
+    Widget._ctor(self, name)
+    self.owner = owner
+    self.configs = configs
+    self.lift = lift
+    self:UpdateWhilePaused(false)
+    self:SetClickable(false)
+    self:SetHAnchor(ANCHOR_LEFT)
+    self:SetVAnchor(ANCHOR_BOTTOM)
+
+    self.border = self:AddChild(Image("images/ui.xml", "white.tex"))
+    self.border:SetTint(unpack(BORDER_COLOUR))
+    self.bg = self:AddChild(Image("images/ui.xml", "white.tex"))
+    self.bg:SetTint(unpack(BG_COLOUR))
+
+    self.bars = {}
+    self.fill_widths = {}
+    self.visible = {}
+    self.enabled = {}
+    self._ghost = false
+
+    for barname, cfg in pairs(configs) do
+        self:_CreateBar(barname, cfg.colour, cfg.height, -cfg.height)
+        self.visible[barname] = false
+        self.fill_widths[barname] = 0
+        self.enabled[barname] = false
+    end
+
+    self:Relayout()
+
+    -- 位置/数据刷新统一由相机回调驱动；子类可覆盖 _OnCameraUpdate。
+    -- 只有定义了 OnUpdate 的子类才调 StartUpdating，否则 FrontEnd 逐帧调用空方法会崩。
+    CameraUtil.FollowCamera(self, function() self:_OnCameraUpdate() end)
+end)
+
+function StatusBarsBase:_CreateBar(name, colour, height, row_y)
     local bar = {}
     bar._h = height
 
-    bar.fill = self:AddChild(Image(WHITE_ATLAS, WHITE_TEX))
+    bar.fill = self:AddChild(Image("images/ui.xml", "white.tex"))
     bar.fill:SetPosition(0, row_y, 0)
     bar.fill:SetSize(1, height)
     bar.fill:SetTint(unpack(colour))
     bar.fill:SetHRegPoint(ANCHOR_LEFT)
 
-    bar.penalty = self:AddChild(Image(WHITE_ATLAS, WHITE_TEX))
+    bar.penalty = self:AddChild(Image("images/ui.xml", "white.tex"))
     bar.penalty:SetTint(unpack(PENALTY_COLOUR))
     bar.penalty:SetSize(1, height)
     bar.penalty:SetHRegPoint(ANCHOR_LEFT)
     bar.penalty:Hide()
 
-    bar.label = self:AddChild(Text(CODEFONT, 9))
+    bar.label = self:AddChild(Text(CODEFONT, 12))
     bar.label:SetColour(1, 1, 1, 1)
     bar.label:SetHAlign(ANCHOR_MIDDLE)
     bar.label:SetPosition(BAR_W * 0.5, row_y - 1, 0)
@@ -107,40 +159,173 @@ local function CreateBar(self, name, colour, height, row_y)
     return bar
 end
 
-local PlayerStatusBars = Class(Widget, function(self, owner)
-    Widget._ctor(self, "PlayerStatusBars")
-    self.owner = owner
-    self:UpdateWhilePaused(false)
-    self:SetClickable(false)
-    self:SetHAnchor(ANCHOR_LEFT)
-    self:SetVAnchor(ANCHOR_BOTTOM)
-
-    self.border = self:AddChild(Image(WHITE_ATLAS, WHITE_TEX))
-    self.border:SetTint(unpack(BORDER_COLOUR))
-
-    self.bg = self:AddChild(Image(WHITE_ATLAS, WHITE_TEX))
-    self.bg:SetTint(unpack(BG_COLOUR))
-
-    self.bars = {}
-    self.fill_widths = {}
-    self.visible = {}
-    self.enabled = {}
-    self._ghost = false
-
-    for name, cfg in pairs(BAR_CONFIGS) do
-        CreateBar(self, name, cfg.colour, cfg.height, -cfg.height)
-        self.visible[name] = false
-        self.fill_widths[name] = 0
-        self.enabled[name] = false
+function StatusBarsBase:Relayout()
+    local active = {}
+    for name, cfg in pairs(self.configs) do
+        if self.enabled[name] then
+            active[#active + 1] = { name = name, index = cfg.index, height = cfg.height }
+        end
     end
+    table.sort(active, function(a, b) return a.index < b.index end)
+
+    local count = #active
+    self._total_h = 0
+    if count == 0 then return end
+
+    local total_h = 0
+    for _, entry in ipairs(active) do
+        total_h = total_h + entry.height
+    end
+    self._total_h = total_h
+    local center_y = -total_h * 0.5
+
+    self.border:SetSize(BAR_W + OUTER_BORDER * 2, total_h + OUTER_BORDER * 2)
+    self.border:SetPosition(BAR_W * 0.5, center_y, 0)
+    self.bg:SetSize(BAR_W, total_h)
+    self.bg:SetPosition(BAR_W * 0.5, center_y, 0)
+
+    local y_offset = 0
+    for _, entry in ipairs(active) do
+        local bar = self.bars[entry.name]
+        if bar then
+            local row_y = y_offset - entry.height * 0.5
+            bar._y = row_y
+            bar._h = entry.height
+            local fill_w = bar.fill:GetSize()
+            bar.fill:SetSize(fill_w, entry.height)
+            local pen_w = bar.penalty:GetSize()
+            bar.penalty:SetSize(pen_w, entry.height)
+            bar.fill:SetPosition(0, row_y, 0)
+            bar.label:SetPosition(BAR_W * 0.5, row_y - 1, 0)
+            y_offset = y_offset - entry.height
+        end
+    end
+
+    for name in pairs(self.configs) do
+        if not self.enabled[name] then
+            local bar = self.bars[name]
+            if bar then
+                bar.fill:Hide()
+                bar.penalty:Hide()
+                bar.label:Hide()
+                self.visible[name] = false
+                self.fill_widths[name] = 0
+            end
+        end
+    end
+end
+
+function StatusBarsBase:SetBarValue(name, current, max_value, label)
+    local bar = self.bars[name]
+    if not bar then return end
+
+    local show = current > 0 and max_value > 0
+    -- optional 条（护盾 / 电路）无数值时整行收起，其余条保持原有行为
+    if self.configs[name].optional then
+        if show ~= self.enabled[name] then
+            self.enabled[name] = show
+            self:Relayout()
+        end
+    elseif max_value > 0 and not self.enabled[name] then
+        self.enabled[name] = true
+        self:Relayout()
+    end
+
+    if show then
+        local fill_px = FILL_W * current / max_value
+        self.fill_widths[name] = fill_px
+        bar.fill:SetSize(fill_px, bar._h)
+        bar.fill:Show()
+        bar.label:SetString(label or string.format("%d / %d", math.floor(current), max_value))
+        bar.label:Show()
+        self.visible[name] = true
+    else
+        self.fill_widths[name] = 0
+        bar.fill:Hide()
+        bar.label:Hide()
+        self.visible[name] = false
+    end
+end
+
+function StatusBarsBase:SetPenalty(name, penalty_pct)
+    local bar = self.bars[name]
+    if not bar then return end
+
+    if penalty_pct and penalty_pct > 0 and self.visible[name] then
+        local penalty_px = FILL_W * penalty_pct
+        local fill_w = self.fill_widths[name] or 0
+        bar.penalty:SetPosition(fill_w, bar._y, 0)
+        bar.penalty:SetSize(penalty_px, bar._h)
+        bar.penalty:Show()
+    else
+        bar.penalty:Hide()
+    end
+end
+
+function StatusBarsBase:SetSanityTint(is_lunacy)
+    local bar = self.bars.sanity
+    if not bar then return end
+    if is_lunacy then
+        bar.fill:SetTint(unpack(SANITY_LUNACY_TINT))
+    else
+        bar.fill:SetTint(unpack(SANITY_NORMAL_TINT))
+    end
+end
+
+function StatusBarsBase:SetAllVisible(visible)
+    if visible then
+        self.border:Show()
+        self.bg:Show()
+    else
+        self.border:Hide()
+        self.bg:Hide()
+    end
+    for name, bar in pairs(self.bars) do
+        if visible then
+            if self.visible[name] then
+                bar.fill:Show()
+                bar.label:Show()
+            end
+        else
+            bar.fill:Hide()
+            bar.label:Hide()
+            bar.penalty:Hide()
+        end
+    end
+end
+
+-- 公共屏幕定位：居中 / HUD 缩放 / 距离反比抬高，玩家条与扫描条一致。
+function StatusBarsBase:_UpdateScreenPosition()
+    local owner = self.owner
+    if owner == nil or not owner:IsValid() then return end
+    local hud_scale = TheFrontEnd:GetHUDScale()
+    self:SetScale(hud_scale, hud_scale, hud_scale)
+    local x, y = TheSim:GetScreenPos(owner.Transform:GetWorldPosition())
+    local half_w = (BAR_W * 0.5 + OUTER_BORDER) * hud_scale
+    local total_h = (self._total_h or 0) * hud_scale
+    local raise = self.lift * (BASE_DIST / CameraUtil.GetDistance()) + total_h
+    self:SetPosition(x - half_w, y + raise, 0)
+end
+
+-- 默认相机回调：只更新位置。实体条覆盖它，改为「刷新数据 + 定位」。
+function StatusBarsBase:_OnCameraUpdate()
+    self:_UpdateScreenPosition()
+end
+
+--------------------------------------------------------------------------------
+-- 玩家自身状态条：钉在角色头顶。仅保留 PlayerUtil 数据源与幽灵/换人逻辑。
+--------------------------------------------------------------------------------
+local PlayerStatusBars = Class(StatusBarsBase, function(self, owner)
+    StatusBarsBase._ctor(self, "PlayerStatusBars", owner, BAR_CONFIGS, HEAD_LIFT)
 
     self.enabled.health = true
     self.enabled.sanity = true
     self.enabled.hunger = true
-
-    self:_InitEvents()
     self:Relayout()
     self:StartUpdating()
+
+    self:_InitEvents()
+    self:_UpdateScreenPosition()
 
     self.owner:DoTaskInTime(0, function()
         if self.owner == nil or self.owner.IsValid == nil then return end
@@ -150,6 +335,7 @@ local PlayerStatusBars = Class(Widget, function(self, owner)
         self:_OnSanityDirty()
         self:_RefreshShield()
         self:_OnAbigailInit()
+        self:_RefreshWoby()
         self:_RefreshWx78Bars()
     end)
 end)
@@ -164,6 +350,8 @@ function PlayerStatusBars:_InitEvents()
     PlayerUtil:On("inspirationdelta", function(data) self:_OnInspirationDelta(data) end)
     PlayerUtil:On("clientpethealthdirty", function(data) self:_OnAbigailHealthDirty(data) end)
     PlayerUtil:On("clientpetmaxhealthdirty", function(data) self:_OnAbigailMaxHealthDirty(data) end)
+    PlayerUtil:On("pet_hungerdelta", function() self:_RefreshWoby() end)
+    PlayerUtil:On("show_pet_hunger", function() self:_RefreshWoby() end)
     PlayerUtil:On("ms_becameghost", function() self:_OnBecameGhost() end)
     PlayerUtil:On("ms_respawnedfromghost", function() self:_OnRespawned() end)
     PlayerUtil:On("finishseamlessplayerswap", function()
@@ -347,6 +535,27 @@ function PlayerStatusBars:_OnAbigailMaxHealthDirty(data)
     end
 end
 
+-- 沃比饥饿：数据来自玩家身上的 pet_hunger_classified（官方客户端镜像）。
+-- currenthunger / Max 都是 sync 后的值，沃比消失时该 classified 移除、条整行收起。
+function PlayerStatusBars:_RefreshWoby()
+    if self._ghost then return end
+    local c = ThePlayer ~= nil and ThePlayer.pet_hunger_classified or nil
+    if c == nil or c.currenthunger == nil or c.Max == nil then
+        self.enabled.woby = false
+        self:Relayout()
+        return
+    end
+    local cur = c.currenthunger:value()
+    local max = c:Max()
+    if max <= 0 then
+        self.enabled.woby = false
+        self:Relayout()
+        return
+    end
+    self:SetBarValue("woby", cur, max,
+        string.format("沃比 %d/%d", math.floor(cur), max))
+end
+
 function PlayerStatusBars:_OnBecameGhost()
     self._ghost = true
     self:SetAllVisible(false)
@@ -374,75 +583,15 @@ function PlayerStatusBars:_OnRespawned()
     self:_OnSanityDirty()
     self:_RefreshShield()
     self:_OnAbigailInit()
+    self:_RefreshWoby()
     self:_OnWerenessDelta(nil)
     self:_OnMightinessDelta(nil)
     self:_OnInspirationDelta(nil)
     self:_RefreshWx78Bars()
 end
 
-function PlayerStatusBars:Relayout()
-    local active = {}
-    for name, cfg in pairs(BAR_CONFIGS) do
-        if self.enabled[name] then
-            active[#active + 1] = { name = name, index = cfg.index, height = cfg.height }
-        end
-    end
-    table.sort(active, function(a, b) return a.index < b.index end)
-
-    local count = #active
-    if count == 0 then return end
-
-    local total_h = 0
-    for _, entry in ipairs(active) do
-        total_h = total_h + entry.height
-    end
-    local center_y = -total_h * 0.5
-
-    self.border:SetSize(BAR_W + OUTER_BORDER * 2, total_h + OUTER_BORDER * 2)
-    self.border:SetPosition(BAR_W * 0.5, center_y, 0)
-    self.bg:SetSize(BAR_W, total_h)
-    self.bg:SetPosition(BAR_W * 0.5, center_y, 0)
-
-    local y_offset = 0
-    for _, entry in ipairs(active) do
-        local bar = self.bars[entry.name]
-        if bar then
-            local row_y = y_offset - entry.height * 0.5
-            bar._y = row_y
-            bar._h = entry.height
-            local fill_w = bar.fill:GetSize()
-            bar.fill:SetSize(fill_w, entry.height)
-            local pen_w = bar.penalty:GetSize()
-            bar.penalty:SetSize(pen_w, entry.height)
-            bar.fill:SetPosition(0, row_y, 0)
-            bar.label:SetPosition(BAR_W * 0.5, row_y - 1, 0)
-            y_offset = y_offset - entry.height
-        end
-    end
-
-    for name in pairs(BAR_CONFIGS) do
-        if not self.enabled[name] then
-            local bar = self.bars[name]
-            if bar then
-                bar.fill:Hide()
-                bar.penalty:Hide()
-                bar.label:Hide()
-                self.visible[name] = false
-                self.fill_widths[name] = 0
-            end
-        end
-    end
-end
-
 function PlayerStatusBars:OnUpdate(dt)
-    self._tick = (self._tick or 0) + 1
-    if self._tick < 2 then return end
-    self._tick = 0
-
     if not self.owner:IsValid() then return end
-    local x, y = TheSim:GetScreenPos(self.owner.Transform:GetWorldPosition())
-    self:SetPosition(x - (BAR_W * 0.5 + OUTER_BORDER), y + 100, 0)
-
     -- 电路条复用本 Widget 已有的更新循环，不另起定时任务；冷却进度没有脏事件可用
     if self.owner.prefab == "wx78" and not self._ghost then
         self._wx78_shown = true
@@ -453,83 +602,171 @@ function PlayerStatusBars:OnUpdate(dt)
     end
 end
 
-function PlayerStatusBars:SetBarValue(name, current, max_value, label)
-    local bar = self.bars[name]
-    if not bar then return end
+--------------------------------------------------------------------------------
+-- 扫描仪进度条：复用公共显示层，仅保留 Exp_Max 客户端时钟数据源逻辑。
+--------------------------------------------------------------------------------
+-- 官方 _scantime 是服务端私有字段、不联网，只有 _showringfx(0/1/2/3)
+-- 与 wx78_scanner_fx 实体同步：ringfx 启停、仅在活动 fx 存在的帧累加。
+local RING_NONE, RING_SCANNING, RING_FAILED, RING_SUCCESS = 0, 1, 2, 3
+local SCANFX_PREFAB = "wx78_scanner_fx"
+local SCANFX_END_ANIM = "scan_fx_pst"
+local SCAN_DONE_COLOUR = { 0.45, 1, 0.45, 1 }
+local SCAN_FAIL_COLOUR = { 1, 0.45, 0.45, 1 }
 
-    local show = current > 0 and max_value > 0
-    -- optional 条（护盾 / 电路）无数值时整行收起，其余条保持原有行为
-    if BAR_CONFIGS[name].optional then
-        if show ~= self.enabled[name] then
-            self.enabled[name] = show
-            self:Relayout()
-        end
-    elseif max_value > 0 and not self.enabled[name] then
-        self.enabled[name] = true
-        self:Relayout()
+local SCAN_CONFIG = {
+    progress = { colour = SCAN_COLOUR, index = 0, height = BAR_H_ENTITY },
+}
+
+local function GetActiveScanTarget(scanner)
+    local x, y, z = scanner.Transform:GetWorldPosition()
+    local reach = TUNING.WX78_SCANNER_SCANDIST
+    if scanner.GetScannerScanDistance ~= nil then
+        reach = scanner:GetScannerScanDistance() or reach
     end
-
-    if show then
-        local fill_px = FILL_W * current / max_value
-        self.fill_widths[name] = fill_px
-        bar.fill:SetSize(fill_px, bar._h)
-        bar.fill:Show()
-        bar.label:SetString(label or string.format("%d / %d", math.floor(current), max_value))
-        bar.label:Show()
-        self.visible[name] = true
-    else
-        self.fill_widths[name] = 0
-        bar.fill:Hide()
-        bar.label:Hide()
-        self.visible[name] = false
-    end
-end
-
-function PlayerStatusBars:SetPenalty(name, penalty_pct)
-    local bar = self.bars[name]
-    if not bar then return end
-
-    if penalty_pct and penalty_pct > 0 and self.visible[name] then
-        local penalty_px = FILL_W * penalty_pct
-        local fill_w = self.fill_widths[name] or 0
-        bar.penalty:SetPosition(fill_w, bar._y, 0)
-        bar.penalty:SetSize(penalty_px, bar._h)
-        bar.penalty:Show()
-    else
-        bar.penalty:Hide()
-    end
-end
-
-function PlayerStatusBars:SetSanityTint(is_lunacy)
-    local bar = self.bars.sanity
-    if not bar then return end
-    if is_lunacy then
-        bar.fill:SetTint(unpack(SANITY_LUNACY_TINT))
-    else
-        bar.fill:SetTint(unpack(SANITY_NORMAL_TINT))
-    end
-end
-
-function PlayerStatusBars:SetAllVisible(visible)
-    if visible then
-        self.border:Show()
-        self.bg:Show()
-    else
-        self.border:Hide()
-        self.bg:Hide()
-    end
-    for name, bar in pairs(self.bars) do
-        if visible then
-            if self.visible[name] then
-                bar.fill:Show()
-                bar.label:Show()
-            end
-        else
-            bar.fill:Hide()
-            bar.label:Hide()
-            bar.penalty:Hide()
+    for _, e in ipairs(TheSim:FindEntities(x, y, z, reach + 6, { "FX" })) do
+        if e.prefab == SCANFX_PREFAB and e:IsValid()
+            and not (e.AnimState ~= nil and e.AnimState:IsCurrentAnimation(SCANFX_END_ANIM)) then
+            local parent = e.entity ~= nil and e.entity:GetParent() or nil
+            return parent or e
         end
     end
+    return nil
 end
 
-return PlayerStatusBars
+local function IsMyScanner(e)
+    return e ~= nil and e:IsValid() and e.prefab == "wx78_scanner"
+        and e.replica ~= nil and e.replica.follower ~= nil
+        and e.replica.follower:GetLeader() == ThePlayer
+end
+
+local ScanBar = Class(StatusBarsBase, function(self)
+    StatusBarsBase._ctor(self, "ScanBar", nil, SCAN_CONFIG, ENTITY_LIFT)
+    self.enabled.progress = false
+    self:Relayout()
+    self._elapsed = 0
+    self._targettime = TUNING.WX78_SCANNER_MODULETARGETSCANTIME
+    self._owner = nil
+    self.inst:ListenForEvent("onremove", function()
+        if self._task ~= nil then self._task:Cancel(); self._task = nil end
+        if self._hide ~= nil then self._hide:Cancel(); self._hide = nil end
+    end)
+    self:_Refresh()
+end)
+
+function ScanBar:_OnCameraUpdate()
+    self:_Refresh()
+end
+
+function ScanBar:_StopTask()
+    if self._task ~= nil then
+        self._task:Cancel()
+        self._task = nil
+    end
+end
+
+function ScanBar:_StopHide()
+    if self._hide ~= nil then
+        self._hide:Cancel()
+        self._hide = nil
+    end
+end
+
+function ScanBar:_Finish(success)
+    self:_StopTask()
+    if success then
+        self:SetBarValue("progress", 1, 1, "100%")
+        self.bars.progress.fill:SetTint(unpack(SCAN_DONE_COLOUR))
+    else
+        local pct = math.max(0, math.min(100,
+            (self._elapsed / (self._targettime or 1)) * 100))
+        self:SetBarValue("progress", pct, 100, string.format("%d%%", math.floor(pct + 0.5)))
+        self.bars.progress.fill:SetTint(unpack(SCAN_FAIL_COLOUR))
+    end
+    if self._owner ~= nil then
+        self.owner = self._owner
+        self:_UpdateScreenPosition()
+    end
+    self:SetAllVisible(true)
+    self:_StopHide()
+    self._hide = self.inst:DoTaskInTime(success and 1.5 or 1.0, function()
+        self._hide = nil
+        self:SetAllVisible(false)
+    end)
+end
+
+function ScanBar:_Tick()
+    if self._owner == nil or not self._owner:IsValid() then
+        self:_StopTask()
+        self:SetAllVisible(false)
+        return
+    end
+    local target = GetActiveScanTarget(self._owner)
+    if target ~= nil then
+        self._elapsed = self._elapsed + FRAMES
+        if target.HasTag ~= nil and target:HasTag("epic") then
+            self._targettime = TUNING.WX78_SCANNER_MODULETARGETSCANTIME_EPIC
+        end
+    end
+    if self._elapsed >= self._targettime then
+        self:_Finish(true)
+        return
+    end
+    local pct = math.max(0, math.min(100, self._elapsed / self._targettime * 100))
+    self:SetBarValue("progress", pct, 100, string.format("%d%%", math.floor(pct + 0.5)))
+    self.bars.progress.fill:SetTint(unpack(target ~= nil and SCAN_COLOUR or SCAN_COLOUR))
+    self.owner = self._owner
+    self:_UpdateScreenPosition()
+    self:SetAllVisible(true)
+end
+
+-- 找当前玩家的扫描仪：命中缓存直接返回，失效时用 replica.follower 归属判定再搜。
+function ScanBar:_FindOwner()
+    if IsMyScanner(self._owner) then return self._owner end
+    self._owner = nil
+    if ThePlayer == nil or not ThePlayer:IsValid() then return nil end
+    local x, y, z = ThePlayer.Transform:GetWorldPosition()
+    for _, e in ipairs(TheSim:FindEntities(x, y, z, 40, { "companion" })) do
+        if IsMyScanner(e) then
+            self._owner = e
+            break
+        end
+    end
+    return self._owner
+end
+
+function ScanBar:_Refresh()
+    local scanner = self:_FindOwner()
+    if scanner == nil or scanner._showringfx == nil then
+        self:_StopTask()
+        self:SetAllVisible(false)
+        return
+    end
+    local v = scanner._showringfx:value()
+    if v == RING_SCANNING then
+        if self._task == nil then
+            self:_StopHide()
+            self._elapsed = 0
+            self._targettime = TUNING.WX78_SCANNER_MODULETARGETSCANTIME
+            self._tick_fn = self._tick_fn or function() self:_Tick() end
+            self._task = self.inst:DoPeriodicTask(FRAMES, self._tick_fn)
+            self:_Tick()   -- 立即定位一次；之后由 task 独占累加，避免双 Tick 翻倍
+        end
+    elseif self._task ~= nil then
+        -- SUCCESS/FAIL 会被官方立刻重置为 NONE，故以本机时钟为准判定完成。
+        if v == RING_NONE or v == RING_SUCCESS or v == RING_FAILED then
+            local done = self._elapsed >= (self._targettime or 1) - 0.25
+            self:_Finish(v == RING_SUCCESS or done)
+        end
+    end
+    -- 完成/失败闪屏期间 _task 已停，但仍要跟随飞行中的扫描仪，否则条留在原地。
+    -- 新扫描开始时 _StopHide 会清掉 _hide，不会与 _Tick 的定位冲突。
+    if self._hide ~= nil then
+        self.owner = scanner
+        self:_UpdateScreenPosition()
+    end
+end
+
+return {
+    PlayerStatusBars = PlayerStatusBars,
+    ScanBar = ScanBar,
+}

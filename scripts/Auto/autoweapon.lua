@@ -202,6 +202,14 @@ local function GetPrefabFromInventory(prefab)
     return bestItem
 end
 
+-- 自动选到弹弓候选时复用手动右键装备的同一条前置链（判定 + 童心勋章组）
+local function PrepareSlingshotMedal(weapon)
+    if not weapon or not ItemUtil:IsSlingshot(weapon) then return end
+    local mec = rawget(_G, "MOD_EQUIPMENT_CONTROL")
+    local prepare = mec and mec.PrepareSlingshotEquip
+    if prepare then prepare(weapon, "use") end
+end
+
 -- 基础武器装备函数（必须放在其他装备函数之前）
 local function EquipWeapon(target)
     local ac = PlayerUtil:GetComponent("actioncontroller")
@@ -221,6 +229,7 @@ local function EquipWeapon(target)
         return false
     end
 
+    PrepareSlingshotMedal(weapon)
     return ConfigUtil:AutoEquip("WEAPONS", weapon, true)
 end
 
@@ -287,17 +296,19 @@ local function EquipRanged()
     local ranged = ac:GetItemFromCategory("WEAPONS")
     -- 候选武器可能带 broken 标签（锻造装备 0 耐久）：完全不可用，排除出候选列表不装备
     if ranged and not ItemUtil:IsBroken(ranged) then
+        PrepareSlingshotMedal(ranged)
         return ConfigUtil:AutoEquip("WEAPONS", ranged, true)
     end
     return false
 end
 
-local function WobyRangedTrigger(_)
+-- 坐骑远程候选：沃尔特大沃比 / 其他角色的牛（其他角色不能骑大沃比）
+local function MountedRangedTrigger(_)
     local ac = PlayerUtil:GetComponent("actioncontroller")
     local target = ac and ac:GetItemFromCategory("WEAPONS")
     local equipped = InventoryUtil:GetEquippedItem(EQUIPSLOTS.HANDS)
     return MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.WEAPONS
-        and PlayerUtil:IsRidingBigWoby()
+        and PlayerUtil:IsRiding()
         and target ~= equipped
 end
 
@@ -313,7 +324,7 @@ AddAutoEquip(WortoxAllegianceTrigger, EquipWortoxAllegianceWeapon)
 AddAutoEquip(GlasscutterTrigger, EquipGlasscutter)
 AddAutoEquip(BugzapperTrigger, EquipBugzapper)
 AddAutoEquip(WeaponTrigger, EquipWeapon)
-AddAutoEquip(WobyRangedTrigger, EquipRanged, { requires_target = false })
+AddAutoEquip(MountedRangedTrigger, EquipRanged, { requires_target = false })
 
 -- 调试：触发器名称映射（仅用于日志）
 local TRIGGER_NAMES = {
@@ -321,7 +332,7 @@ local TRIGGER_NAMES = {
     [GlasscutterTrigger]      = "Glasscutter",
     [BugzapperTrigger]        = "Bugzapper",
     [WeaponTrigger]           = "Weapon",
-    [WobyRangedTrigger]       = "Woby",
+    [MountedRangedTrigger]    = "Mounted",
 }
 
 local function Init()
@@ -342,7 +353,7 @@ local function Init()
     function PlayerController:DoAttackButton(retarget)
         local force_attack = TheInput:IsControlPressed(CONTROL_FORCE_ATTACK)
 
-        -- 无需目标的自动切换（如大沃比骑乘远程武器）
+        -- 无需目标的自动切换（如坐骑远程武器）
         for i = 1, #AutoEquipFns do
             local rule = AutoEquipFns[i]
             if rule.requires_target == false and rule.trigger(nil) then

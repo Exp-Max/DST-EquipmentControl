@@ -751,6 +751,7 @@ local function CM_SetupMiddleClickStore()
             local replica = InventoryUtil:GetContainerReplica(inst)
             if inst:IsValid()
                 and replica ~= nil
+                and not inst:HasTag("stewer")
                 and not (inst.replica.inventoryitem and inst.replica.inventoryitem:IsGrandOwner(ThePlayer))
                 and CM_CanPutIn(inst, item) then
                 local rank

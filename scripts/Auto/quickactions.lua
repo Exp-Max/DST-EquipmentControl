@@ -209,6 +209,9 @@ local function StopDarkSoulAuto()
     _dark_soul_auto_active = false
 end
 
+-- 配置面板关闭「黑暗灵魂自动」时同步打断在途线程，不等当前动作走完
+MOD_EQUIPMENT_CONTROL.StopDarkSoulAuto = StopDarkSoulAuto
+
 local function IsDarkSoul(target)
     return target ~= nil and target.prefab == "rage_krampus_soul"
 end
@@ -239,8 +242,15 @@ local function WaitDarkSoulActionDone(self, max_seconds)
     until waited >= max_seconds
 end
 
+-- 可冷却物优先级：熔岩鳗鱼优先，没有才用红晶（两者是官方仅有的 cooldownable 物品）
 local function GetCooldownableItem()
-    return ScanInventory(function(item) return item:HasTag("cooldownable") end)
+    return ScanInventory(
+        function(item) return item:HasTag("cooldownable") end,
+        function(item)
+            return item.prefab == "lavaeel" and 2
+                or (item.prefab == "medal_obsidian" and 1 or 0)
+        end
+    )
 end
 
 local function GetMandrakeItem()
@@ -1122,6 +1132,8 @@ local function StartDarkSoulAuto(self, target)
             -- pcall 只包纯判定（不挂起）；动作执行与等待放外面，
             -- 避免 Lua 5.1 "attempt to yield across C-call boundary" 让托管误退出。
             local ok, stop, rmb = pcall(function()
+                -- 自动开关被关闭（面板开关/配置文件）→ 立即打断，不再做下一轮
+                if not IsDarkSoulAutoEnabled() then return true end
                 -- 灵魂失效/不可见/已死亡 → 退出；死亡判定用官方 IsEntityDead
                 -- （componentutil.lua:7），不再自己拼 components.health:IsDead()
                 if not target:IsValid() or not target.entity:IsVisible()
@@ -1275,6 +1287,8 @@ end
 --   判定恒 false）；必须包一层闭包按冒号调用（与 automedal 里 IsGoggle 的处理同理）。
 local PrepareBookRead, BookReadActionsModifier = MakeMedalItemHandler("READ", function(item) return ItemUtil:IsBook(item) end)
 local PrepareSlingshotEquip, SlingshotEquipActionsModifier = MakeMedalItemHandler("EQUIP", function(item) return ItemUtil:IsSlingshot(item) end)
+-- 导出给自动武器候选复用手动装备的同一条前置链（判定 + 童心勋章组）
+MOD_EQUIPMENT_CONTROL.PrepareSlingshotEquip = PrepareSlingshotEquip
 -- 吃调味料：本源主厨就位后右键调料为"吃"（空手物品栏通道）
 local PrepareEatSpices, EatSpicesActionsModifier = MakeMedalItemHandler("MEDAL_EAT_SPICES", IsEdibleSpice)
 local PrepareBellRing = MakeMedalItemHandler(nil, function(item) return item and item:HasTag("bell") end, {"naughty_certificate"})
@@ -1392,7 +1406,6 @@ local function Init()
     ActionUtil:RegisterInventoryItemHandler(ThePlayer, 0, PrepareBellRing)
 
     -- 空白/融合勋章 → 传承勋章；吞噬系法杖 → 本源[植物+丰收]
-    -- （原 automedal 的 HUD 悬停通道已移除，两条都走物品栏格子通道）
     ActionUtil:RegisterInventoryItemHandler(ThePlayer, 0, PrepareBlankOrFusion)
     ActionUtil:RegisterInventoryItemHandler(ThePlayer, 0, PrepareDevourStaff)
 

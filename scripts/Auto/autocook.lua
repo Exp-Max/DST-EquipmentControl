@@ -12,6 +12,7 @@
 local cooking = require("cooking")
 local InventoryUtil = require("util/inventoryutil")
 local InsightUtil = require("util/insightutil")
+local ShowMeUtil = require("util/showmeutil")
 local InventoryEventService = require("util/inventoryeventservice")
 local ItemUtil = require("util/itemutil")
 local AutocookPanel = require("widgets/autocookpanel")
@@ -26,12 +27,6 @@ local SIMMERED_COOKERS = {
     simmeredmoonlight_pro = true,
     simmeredmoonlight_inf = true,
     simmeredmoonlight_pro_inf = true,
-}
-
-local COOKER_PREFABS = {
-    cookpot = true,
-    portablecookpot = true,
-    archive_cookpot = true,
 }
 
 local DEFAULT_COOKER_SLOTS = 4
@@ -66,12 +61,16 @@ end
 
 -- 官方 cooking.recipes 按锅具分表，大厨菜只注册在 portablecookpot：
 -- 严格按当前锅取名，不做「随便挑一个 cooker」兜底，普通锅才不会做大厨菜。
--- 月炆宝炊按棱镜真实路径 cooking.CalculateRecipe("portablecookpot", names) 归一。
+-- 月炆宝炊按棱镜真实路径 cooking.CalculateRecipe("portablecookpot", names) 归一；
+-- 红晶锅配方从便携锅浅拷贝、全标 no_cookbook 导致按原名取目录为空，也归一到便携锅。
 local function GetRecipeCookerName(cooker_inst)
     if IsSimmeredMoonlight(cooker_inst) then
         return "portablecookpot"
     end
     local name = cooker_inst ~= nil and cooker_inst.prefab or nil
+    if name == "medal_cookpot" then
+        return "portablecookpot"
+    end
     if name == nil or cooking.recipes[name] == nil then
         return "cookpot"
     end
@@ -82,14 +81,15 @@ local function IsCooker(inst)
     if inst == nil then
         return false
     end
+    -- 便携调味站带 stewer 标签却只能调味、不能烹饪：不弹烹饪面板（后续另做调味面板）
+    if inst.prefab == "portablespicer" then
+        return false
+    end
     -- 月炆宝炊只有 moonsimmered 组件，没有 stewer 标签
     if IsSimmeredMoonlight(inst) then
         return true
     end
-    if COOKER_PREFABS[inst.prefab] then
-        return true
-    end
-    -- 模组锅具通常沿用炖锅的 stewer 标签
+    -- 官方 cookpot/portablecookpot/archive_cookpot 与沿用标签的模组锅具都带 stewer
     return inst:HasTag("stewer")
 end
 
@@ -111,23 +111,10 @@ local function CollectAllRecipes()
     RecipeDB.ALL = {}
     RecipeDB.BY_PREFAB = {}
 
-    local cookers_to_collect = {"cookpot", "portablecookpot"}
-
-    local function IsModCooker(name)
-        return name ~= "cookpot"
-            and name ~= "portablecookpot"
-            and name ~= "portablespicer"
-            and name ~= "portableblender"
-    end
-
-    for cooker_name in pairs(cooking.recipes) do
-        if IsModCooker(cooker_name) then
-            table.insert(cookers_to_collect, cooker_name)
-        end
-    end
-
-    for _, cooker_name in ipairs(cookers_to_collect) do
-        local recipes = cooking.recipes[cooker_name]
+    -- 直接遍历 cooking.recipes：官方锅与 mod 专属锅（配方只注册在 mod 锅名下）一视同仁。
+    -- portablespicer/portableblender 的桶虽会生成，但这两类锅不弹烹饪面板（见 IsCooker），
+    -- 桶不会被读取，无需在此额外排除。
+    for cooker_name, recipes in pairs(cooking.recipes) do
         if recipes ~= nil then
             for prefab, recipe_def in pairs(recipes) do
                 if recipe_def.test ~= nil
@@ -308,43 +295,12 @@ end
 -- 优先级：Insight 精确计数 > EC 箱子记忆快照 > ShowMe 存在性。
 local function AddEstimatedSources(census, cooker_inst)
     local CM = MOD_EQUIPMENT_CONTROL.CM
-    local insight_ready = InsightUtil.IsAvailable()
 
     for _, ent in ipairs(FindNearbyContainers(cooker_inst)) do
         if IsScannableStorage(ent, cooker_inst) then
-            local exact = nil
-            local presence = nil
+            local exact = InsightUtil.GetContainerCounts(ent)
+            local presence = ShowMeUtil.GetContainerCounts(ent)
             local memory = nil
-
-            -- Insight：网络下发的真实 stacksize，关闭容器里最可信
-            if insight_ready then
-                local info = InsightUtil.GetAll(ent)
-                local cont = info ~= nil and type(info.special_data) == "table"
-                    and info.special_data.container or nil
-                if cont ~= nil and type(cont.contents) == "table" then
-                    exact = {}
-                    for _, v in ipairs(cont.contents) do
-                        if v.prefab ~= nil then
-                            exact[v.prefab] = (exact[v.prefab] or 0)
-                                + (tonumber(v.stacksize) or 1)
-                        end
-                    end
-                    if next(exact) == nil then
-                        exact = nil
-                    end
-                end
-            end
-
-            -- ShowMe：只有「有哪些 prefab」，数量按 1 计
-            if ent.ShowMe_chest_table ~= nil then
-                presence = {}
-                for prefab in pairs(ent.ShowMe_chest_table) do
-                    presence[prefab] = 1
-                end
-                if next(presence) == nil then
-                    presence = nil
-                end
-            end
 
             -- EC 箱子记忆：开箱→关箱快照，带 stacksize；槽位不作为投料依据
             if CONFIG.CHEST_MEMORY_ENABLED ~= false and CM ~= nil and CM.chest ~= nil then

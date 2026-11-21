@@ -122,6 +122,23 @@ function CameraUtil.RemoveListener(src, cb)
     TheCamera:RemoveListener(src, cb)
 end
 
+-- 让 widget 逐帧跟随镜头：封装注册与销毁注销，调用方只提供回调。
+-- src 用 widget.inst 作稳定 key；widget:Kill() → inst:Remove() 触发 onremove 时自动注销，
+-- 避免残留闭包持有已废 widget。返回是否注册成功（TheCamera 未就绪时为 false）。
+function CameraUtil.FollowCamera(widget, cb)
+    if widget == nil or widget.inst == nil or cb == nil then
+        return false
+    end
+    local src = widget.inst
+    if not CameraUtil.AddListener(src, cb) then
+        return false
+    end
+    src:ListenForEvent("onremove", function()
+        CameraUtil.RemoveListener(src, cb)
+    end)
+    return true
+end
+
 -- 直接读官方相机距离字段；兜底 30 取自官方默认值（followcamera.lua:35）。
 function CameraUtil.GetDistance()
     return TheCamera ~= nil and TheCamera.distance or 30

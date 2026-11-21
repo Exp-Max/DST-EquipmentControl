@@ -284,6 +284,17 @@ fns.OnClientPetMaxHealthDirty = function(inst, data)
     fns.FireEventCallbacks(PlayerUtil, "clientpetmaxhealthdirty", data, inst)
 end
 
+-- pet_hunger_classified 事件（沃尔特沃比饥饿）：show_pet_hunger 推送 bool，
+-- pet_hungerdelta 推送 { newpercent = ... }，均由官方推到玩家身上。
+-- 参考 prefabs/pet_hunger_classified.lua:60,174,265,277
+fns.OnPetHungerDelta = function(inst, data)
+    fns.FireEventCallbacks(PlayerUtil, "pet_hungerdelta", data, inst)
+end
+
+fns.OnShowPetHunger = function(inst, show)
+    fns.FireEventCallbacks(PlayerUtil, "show_pet_hunger", show, inst)
+end
+
 -- =============================================
 -- 事件绑定/解绑（逐个注册命名函数，遵循 player_common.lua 模式）
 -- =============================================
@@ -324,6 +335,8 @@ fns.RegisterPlayerEvents = function(player)
     player:ListenForEvent("miasmalevel", fns.OnMiasmaChanged)
     player:ListenForEvent("clientpethealthdirty", fns.OnClientPetHealthDirty)
     player:ListenForEvent("clientpetmaxhealthdirty", fns.OnClientPetMaxHealthDirty)
+    player:ListenForEvent("pet_hungerdelta", fns.OnPetHungerDelta)
+    player:ListenForEvent("show_pet_hunger", fns.OnShowPetHunger)
 
     if player.wx78_classified then
         player.wx78_classified:ListenForEvent("shielddirty", fns.OnShieldDirty)
@@ -364,6 +377,8 @@ fns.UnregisterPlayerEvents = function(player)
     player:RemoveEventCallback("miasmalevel", fns.OnMiasmaChanged)
     player:RemoveEventCallback("clientpethealthdirty", fns.OnClientPetHealthDirty)
     player:RemoveEventCallback("clientpetmaxhealthdirty", fns.OnClientPetMaxHealthDirty)
+    player:RemoveEventCallback("pet_hungerdelta", fns.OnPetHungerDelta)
+    player:RemoveEventCallback("show_pet_hunger", fns.OnShowPetHunger)
 
     if player.wx78_classified then
         player.wx78_classified:RemoveEventCallback("shielddirty", fns.OnShieldDirty)
@@ -373,6 +388,20 @@ end
 -- =============================================
 -- 状态查询函数（严格遵循 player_common.lua 官方写法）
 -- =============================================
+
+-- SG 状态标签：自动勋章用它判定工作/攻击/短动作上下文，业务层不直连 ThePlayer.sg
+fns.HasWorkingStateTag = function(inst)
+    if not inst.sg then return false end
+    return inst.sg:HasStateTag("working") or inst.sg:HasStateTag("fishing")
+        or inst.sg:HasStateTag("doing") or inst.sg:HasStateTag("busy")
+end
+fns.HasShortActionStateTag = function(inst)
+    if not inst.sg then return false end
+    return inst.sg:HasStateTag("doing") or inst.sg:HasStateTag("busy")
+end
+fns.HasAttackStateTag = function(inst)
+    return inst.sg ~= nil and inst.sg:HasStateTag("attack")
+end
 
 -- 参考 player_common.lua:217-225
 fns.IsFreezing = function(inst)
@@ -1038,6 +1067,19 @@ end
 -- =============================================
 -- 状态查询（组件方法，委托给 fns 中的函数）
 -- =============================================
+
+-- 工作/钓鱼/短动作状态（自动勋章工作上下文）
+function PlayerUtil:IsWorkingState()
+    return fns.Query(fns.HasWorkingStateTag, false)
+end
+-- 短动作状态（doing/busy），用于 PICK 联动等短上下文
+function PlayerUtil:IsShortActionState()
+    return fns.Query(fns.HasShortActionStateTag, false)
+end
+-- 攻击状态
+function PlayerUtil:IsAttackingState()
+    return fns.Query(fns.HasAttackStateTag, false)
+end
 
 function PlayerUtil:IsFreezing()
     return fns.Query(fns.IsFreezing, false)

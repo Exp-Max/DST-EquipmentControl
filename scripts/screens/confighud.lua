@@ -319,7 +319,12 @@ local FEATURES = {
             { type = "toggle", label = "调味",           config_key = "QUICK_ACTION_MEDAL_CHEFFLAVOUR" },
             { type = "toggle", label = "吃调味料",       config_key = "QUICK_ACTION_MEDAL_EAT_SPICES" },
             { type = "toggle", label = "吸收黑暗灵魂",   config_key = "QUICK_ACTION_MEDAL_SOUL_ABSORB" },
-            { type = "toggle", label = "黑暗灵魂自动",   config_key = "QUICK_ACTION_MEDAL_SOUL_AUTO" },
+            { type = "toggle", label = "黑暗灵魂自动",   config_key = "QUICK_ACTION_MEDAL_SOUL_AUTO",
+                on_toggle = function()
+                    if MOD_EQUIPMENT_CONTROL.StopDarkSoulAuto then
+                        MOD_EQUIPMENT_CONTROL.StopDarkSoulAuto()
+                    end
+                end },
         } },
 
     --==========================================================================
@@ -855,7 +860,9 @@ function ConfigHUD:ShowSubPanel(feature)
 end
 -- 构建横向滑条：轨道/把手复用官方滚动条素材（scrollbar_bar / scrollbar_handle），
 -- 左右箭头用 ui.xml 的 crafting_inventory_arrow_l/r（制作栏翻页粗箭头，指向左右），
--- 交互逻辑沿袭模组自身的「点击跳转 + 箭头步进」
+-- 交互：抓轨道或把手拖动实时改值 + 单击跳转 + 箭头步进 + 滚轮步进
+-- （拖动机制与官方滚动条 / 配置扩展模组同源：ImageButton 的 SetWhileDown 每帧跟随鼠标 X，
+--   SetOnDown 锁焦点保证拖出热区不丢，取代自轮询 StartUpdating）
 -- sl = { label, config_key, value_key, min, max, step }
 function ConfigHUD:BuildSlider(sl)
     local SLIDER_W  = 300
@@ -882,18 +889,22 @@ function ConfigHUD:BuildSlider(sl)
     track_img:SetClickable(false)
 
     -- 把手：scrollbar_handle.tex（官方素材，缩放到 0.3 与官方一致）
+    -- 纯视觉元素；拖动由下方透明 click_area 统一接管（与配置扩展模组同源：整条轨道可抓）
     local knob = w:AddChild(Image(CRAFTING_ATLAS, "scrollbar_handle.tex"))
     knob:SetScale(0.3)
     knob:SetClickable(false)
 
-    -- 点击热区：透明 square 铺满轨道 2 倍高度（不可见、无颜色，只管接收点击）
-    -- ⚠ ImageButton:SetTextures 里 image:ScaleToSize 不改变按钮自身可点范围，
-    -- 必须用独立 square 充当热区（alpha=0），才能在 300×22 区域内正常响应点击。
+    -- 点击/拖动热区：透明 square 铺满整条轨道（不可见、alpha=0，只管接收点击）。
+    -- 置于最上层覆盖轨道与把手，使轨道任意处与把手都可抓取拖动；
+    -- 左右箭头位于热区宽度之外（±SLIDER_W/2），不受影响。
     local click_area = w:AddChild(ImageButton("images/global.xml", "square.tex"))
     click_area.image:SetTint(0, 0, 0, 0)
     click_area.image:ScaleToSize(SLIDER_W, TRACK_H * 2)
-    click_area.scale_on_hover = false
-    click_area:MoveToBack()
+    click_area.scale_on_focus = false
+    click_area.move_on_click = false
+    -- 箭头按钮提到热区之上，避免被透明热区遮挡点击
+    left_btn:MoveToFront()
+    right_btn:MoveToFront()
 
     -- 标签：左边名称，右边百分比
     local lbl_name = w:AddChild(Text(CHATFONT, 16, sl.label or ""))
@@ -929,22 +940,39 @@ function ConfigHUD:BuildSlider(sl)
         if self._subgrid then self._subgrid:RefreshView() end
     end
 
-    -- 点击轨道：从鼠标 X 换算百分比
-    click_area:SetOnClick(function()
+    -- 按鼠标 X 计算值（轨道局部坐标 → 百分比 → 按步长量化），拖动与单击跳转共用。
+    local function ApplyFromMouse()
         local sp = TheInput:GetScreenPosition()
         local wx, wy = w.inst.UITransform:GetWorldPosition()
         local scale = w:GetScale():Get()
         local lx = (sp.x - wx) / scale
         local pct = math.clamp((lx + SLIDER_W / 2) / SLIDER_W, 0, 1)
         local max = GetMax()
-
         local newval = math.clamp(
             math.floor((pct * (max - sl.min) + sl.min) / sl.step + 0.5) * sl.step,
             sl.min, max
         )
-        MOD_EQUIPMENT_CONTROL.CONFIG[sl.value_key] = newval
-        if MOD_EQUIPMENT_CONTROL.ConfigSave then MOD_EQUIPMENT_CONTROL.ConfigSave() end
-        AfterChange(newval)
+        local cur = MOD_EQUIPMENT_CONTROL.CONFIG[sl.value_key] or sl.min
+        if newval ~= cur then
+            MOD_EQUIPMENT_CONTROL.CONFIG[sl.value_key] = newval
+            if MOD_EQUIPMENT_CONTROL.ConfigSave then MOD_EQUIPMENT_CONTROL.ConfigSave() end
+            AfterChange(newval)
+        end
+    end
+
+    -- 原生拖动手势（与官方滚动条 / 配置扩展模组 remi_sliderscreen 同源）：
+    -- ImageButton 的 SetWhileDown 在按住期间每一帧触发，直接跟随鼠标 X；
+    -- SetOnDown 锁焦点（LockFocus）保证拖出热区也不丢；SetOnClick 解锁。
+    -- 按下瞬间 WhileDown 立即触发一次 → 单击即跳到光标位置，按住即进入拖动。
+    -- （左右箭头步进、滚轮步进保留，互不冲突）
+    click_area:SetOnDown(function()
+        TheFrontEnd:LockFocus(true)
+    end)
+    click_area:SetWhileDown(function()
+        ApplyFromMouse()
+    end)
+    click_area:SetOnClick(function()
+        TheFrontEnd:LockFocus(false)
     end)
 
     -- 左按钮：每次减一个步长

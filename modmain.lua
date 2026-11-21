@@ -179,12 +179,14 @@ do
 end
 
 -- 玩家自身状态条（Widget 屏幕空间，固定在头顶，不随缩放改变大小）
+-- 以及跟随世界实体的状态条（沃比饥饿 / WX-78 扫描仪进度，钉在各自实体上方）
 do
     AddClassPostConstruct("widgets/controls", function(self)
         if self.owner == nil or self.owner ~= ThePlayer then return end
-        local PlayerStatusBars = require "widgets/playerstatusbars"
-        self.playerstatusbars = self.owner.HUD:AddChild(
-            PlayerStatusBars(self.owner))
+        local hud = self.owner.HUD
+        local Bars = require "widgets/playerstatusbars"
+        self.playerstatusbars = hud:AddChild(Bars.PlayerStatusBars(self.owner))
+        self.scanbar = hud:AddChild(Bars.ScanBar())
     end)
 end
 

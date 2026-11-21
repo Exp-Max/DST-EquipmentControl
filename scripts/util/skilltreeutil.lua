@@ -554,14 +554,37 @@ end
 -- 客户端镜像只在本次选人出生有效，下地 / 上地不再重建，
 -- 避免放出服务端不认的假配方。
 --
--- 服务端 VM 独立，客户端 ValidateCharacterData 钩子改不到服务端
--- blob；它只负责客户端侧读档时剥掉重点技能。
+-- 服务端 VM 独立，客户端改动碰不到服务端 blob；选人出生握手做三件事：
+--   1) _RestoreNormalSkills：把返还的 15 点用官方 ActivateSkill 点回玩家
+--      选人界面选的合法技能（source 取 OPAH 备份，必须先做，写表后 current 会遮蔽 backup）；
+--   2) _ApplyFocusSkillsClient：把重点技能写进客户端表让 IsActivated 认账（造机 / 快递 UI），
+--      不占点数；
+--   3) 点数读数剔除重点技能，合法技能照常扣点。
+-- 读档 / 手动点技能的 ValidateCharacterData：超预算时临时剥掉重点技能过校验，
+-- 随后立即写回，避免整表被官方判定为坏数据清空。
 -- 角色与技能清单由调用方 RegisterFocusSkills 注册。
 -- ============================================================
 
 -- 来源：模组自实现：基于官方技能树数据的出生请求注入
 function SkillTreeUtil:RegisterFocusSkills(prefab, skills)
     self._focus_skills[prefab] = skills
+end
+
+-- 来源：模组自实现：选人出生后把重点技能写进客户端 activatedskills
+-- 服务端静默激活不发 RPC，客户端表默认是空的，技能点被全额返还；
+-- 直接写表（不调 ActivateSkill，避免发 RPC 给服务端重复激活）。
+function SkillTreeUtil:_ApplyFocusSkillsClient(inst)
+    local focus = self._focus_skills[inst.prefab]
+    local tree = TheSkillTree
+    if focus == nil or tree == nil then return end
+    local skills = tree.activatedskills[inst.prefab]
+    if skills == nil then
+        skills = {}
+        tree.activatedskills[inst.prefab] = skills
+    end
+    for skill in pairs(focus) do
+        skills[skill] = true
+    end
 end
 
 -- 来源：官方：SkillTreeUpdater:ActivateSkill（握手后点回合法技能）
@@ -647,18 +670,51 @@ function SkillTreeUtil:InstallFocusSkills(add_player_postinit, add_prefab_postin
         end
     end
 
-    -- 握手 / 读档时把超预算的重点技能从待校验表里剔除（仅客户端 VM）
     local SkillTreeData = require("skilltreedata")
+
+    -- 点数读数：重点技能是额外激活的，不占那 15 点。
+    -- _ApplyFocusSkillsClient 把它们写进 activatedskills 只为让 IsActivated 认账，
+    -- 这里按写入数量把点数加回去，保持全额可用（15 点）。
+    -- 只改读数，不碰数据层，也不影响官方 ValidateCharacterData 的校验。
+    local old_get_points = SkillTreeData.GetAvailableSkillPoints
+    function SkillTreeData:GetAvailableSkillPoints(characterprefab)
+        local points = old_get_points(self, characterprefab)
+        local focus = util._focus_skills[characterprefab]
+        local skills = focus ~= nil and self.activatedskills[characterprefab] or nil
+        if skills ~= nil then
+            for skill in pairs(focus) do
+                if skills[skill] then
+                    points = points + 1
+                end
+            end
+        end
+        return points
+    end
+
+    -- 握手 / 读档时把超预算的重点技能从待校验表里剔除（仅客户端 VM）；
+    -- 官方校验返还技能点后，立刻把刚剔除的重点技能点回客户端数据。
+    -- 服务端静默激活仍在，客户端点数保持被占用、技能显示已激活。
     local old_validate = SkillTreeData.ValidateCharacterData
     function SkillTreeData:ValidateCharacterData(characterprefab, activatedskills, skillxp, ...)
         local focus = util._focus_skills[characterprefab]
+        local refocus = nil
         if focus ~= nil and type(activatedskills) == "table"
             and table.count(activatedskills) > self:GetPointsForSkillXP(skillxp or 0) then
+            refocus = {}
             for skill in pairs(focus) do
-                activatedskills[skill] = nil
+                if activatedskills[skill] then
+                    table.insert(refocus, skill)
+                    activatedskills[skill] = nil
+                end
             end
         end
-        return old_validate(self, characterprefab, activatedskills, skillxp, ...)
+        local valid = old_validate(self, characterprefab, activatedskills, skillxp, ...)
+        if refocus ~= nil then
+            for _, skill in ipairs(refocus) do
+                activatedskills[skill] = true
+            end
+        end
+        return valid
     end
 
     -- 客户端把重点技能视为已激活（只读镜像，不写技能树数据）
@@ -680,9 +736,13 @@ function SkillTreeUtil:InstallFocusSkills(add_player_postinit, add_prefab_postin
         add_player_postinit(function(inst)
             inst:ListenForEvent("skilltreeinitialized_client", function()
                 if inst ~= ThePlayer or util._focus_skills[inst.prefab] == nil then return end
-                -- 选人出生这次握手直接跳过：服务端已有静默技能，点回会干扰造机窗口
+                -- 选人出生这次握手：先用返还点数点回玩家选的合法技能，
+                -- 再把重点技能写进客户端表点亮造机 UI（必须在点回之后，
+                -- 否则 current 只剩重点技能，_RestoreNormalSkills 会误选它当 source）。
                 if util._focus_spawn_window then
                     util._focus_spawn_window = false
+                    util:_RestoreNormalSkills(inst)
+                    util:_ApplyFocusSkillsClient(inst)
                     return
                 end
                 util:_RestoreNormalSkills(inst)

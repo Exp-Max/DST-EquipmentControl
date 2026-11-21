@@ -102,6 +102,25 @@ function InsightUtil.GetField(inst, field)
     end
 end
 
+-- 容器内容计数：Insight 下发的真实 stacksize，关闭容器里最可信。
+-- → { [prefab] = 总数 }，无数据或空容器返回 nil。
+function InsightUtil.GetContainerCounts(inst)
+    if inst == nil or not InsightUtil.IsAvailable() then return nil end
+    local info = InsightUtil.GetAll(inst)
+    local cont = info ~= nil and type(info.special_data) == "table"
+        and info.special_data.container or nil
+    if cont == nil or type(cont.contents) ~= "table" then return nil end
+
+    local counts = {}
+    for _, v in ipairs(cont.contents) do
+        if v ~= nil and v.prefab ~= nil then
+            counts[v.prefab] = (counts[v.prefab] or 0) + (tonumber(v.stacksize) or 1)
+        end
+    end
+    if next(counts) == nil then return nil end
+    return counts
+end
+
 -- 容器内容检查：Insight 是否追踪到该实体含有指定 prefab。
 -- 直接调用 Insight mod 客户端 replica 的 ContainerHas；未装 Insight 或不可用则返回 false。
 -- prefab 可为字符串或带 .prefab 的实体。

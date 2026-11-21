@@ -598,6 +598,7 @@ end
 
 function ChestMemoryDisplay.AddWidget(owner, ms)
     if not state or not owner or state.chest[owner]
+        or owner:HasTag("stewer")
         or not owner:IsValid()
         or not InventoryUtil:GetContainerReplica(owner) then
         return

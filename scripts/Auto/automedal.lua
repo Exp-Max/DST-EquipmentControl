@@ -1,5 +1,4 @@
 local InventoryUtil = require "util/inventoryutil"
-local InventoryEventService = require "util/inventoryeventservice"
 local PlayerUtil = require "util/playerutil"
 local ItemUtil = require "util/itemutil"
 local ActionUtil = require "util/actionutil"
@@ -167,25 +166,15 @@ local M = setmetatable({}, {
 })
 
 local _craft_builder_pending = nil
--- 融合箱常驻勋章组：与融合箱同时佩戴一般不会卸下，箱满换出腾位时排除
-local RESIDENT_GROUPTAGS = { "speedMedal", "devoursoulMedal" }
 local medal_priority = {}
 local medal_groups = {}
 local prefab_to_grouptag = {}
 local MEDAL_DEFS = nil  -- BuildMedalGroups 动态填充（require 勋章模组数据）
+local final_prefab_by_grouptag = {}  -- 同一次构建里顺手记下的 isfinal 查表
 
--- 从 MEDAL_DEFS 直接获取组内 isfinal 勋章 prefab
--- 注：MEDAL_DEFS 由 BuildMedalGroups() 在运行时填充，模块加载时 nil
+-- 组内 isfinal 勋章 prefab：BuildMedalGroups 时建表，运行期只查表
 local function GetFinalPrefab(grouptag)
-    if not MEDAL_DEFS then
-        return nil
-    end
-    for name, def in pairs(MEDAL_DEFS) do
-        if (def.grouptag or name) == grouptag and def.isfinal then
-            return name
-        end
-    end
-    return nil
+    return final_prefab_by_grouptag[grouptag]
 end
 
 -- ============================================================
@@ -224,10 +213,6 @@ local function BuildActionGroupMap()
     end
 end
 -- =============================================
--- 跨组优先级规则:当多个勋章组同时匹配时，用规则决定最终选择
--- =============================================
-local PRIORITY_RULES = {}
--- =============================================
 -- 融合勋章内容缓存 {[GUID] = {prefab = true, ...}}
 -- =============================================
 local _fusion_cache = {}
@@ -257,6 +242,14 @@ local function _RequestFusionInfo(item)
         if _fusion_cache._pending == nil then _fusion_cache._pending = {} end
         _fusion_cache._pending[item.GUID] = GetTime()
     end
+end
+
+-- 融合箱缓存失效/清 pending：四处调用统一口径，避免直接散写同一张表
+local function InvalidateFusionCache(guid)
+    if guid then _fusion_cache[guid] = nil end
+end
+local function ClearFusionPending(guid)
+    if guid and _fusion_cache._pending then _fusion_cache._pending[guid] = nil end
 end
 
 -- DisplayName → prefab 反向映射（从 STRINGS.NAMES 构建）
@@ -300,9 +293,7 @@ local function _InitFusionCacheListener()
             return
         end
         -- 清除 pending 标记（无论内容是否为空）
-        if _fusion_cache._pending then
-            _fusion_cache._pending[guid] = nil
-        end
+        ClearFusionPending(guid)
         local contents = string.sub(info, semicolon + 1)
         if contents == "" then
             _fusion_cache[guid] = {}
@@ -375,9 +366,7 @@ local function ReadFusionContents(item, prefabs)
         return nil
     end
 
-    if _fusion_cache._pending then
-        _fusion_cache._pending[item.GUID] = nil
-    end
+    ClearFusionPending(item.GUID)
 
     if prefabs then
         for _, pf in ipairs(prefabs) do
@@ -394,7 +383,7 @@ end
 -- （multivariate_certificate.lua:158，SetPristine 前 AddTag）
 -- 不用 classified 容器判定——medal_box 等存储箱也有 classified，会误判
 local function IsFusionBox(item)
-    return item ~= nil and item.HasTag ~= nil and item:HasTag("multivariate_certificate")
+    return ItemUtil:HasTag(item, "multivariate_certificate")
 end
 
 -- 给所有内容未知的融合箱补发一次 RPC（只取数据，不参与裁决）
@@ -464,21 +453,78 @@ local function GetEffectivePrefab(item)
     return prefab
 end
 
--- 统一优先级裁决（合并 medal_priority 档位与 PRIORITY_RULES 跨组主导两套逻辑）
--- 先按跨组主导规则解决不同组冲突；同组（或无组信息）时再按档位数值选出最优
+-- 上下文裁决：action（动作触发：工作/攻击/联动，单槽互斥）> event（环境，单槽后发覆盖）> medal_priority。
+-- 工作/攻击天然互斥，所以 action 合用一个槽；环境事件可与动作并存，但占第二级。
+local _action_context = nil
+local _hover_action_context = nil
+local _event_context = nil
+
+local function SetActionContext(prefabs, check)
+    _action_context = prefabs and { prefabs = prefabs, check = check } or nil
+end
+-- 悬停/移动预览是独立的轻量动作上下文，释放时不得清掉正在执行的工作/攻击上下文
+local function SetHoverActionContext(prefabs, check)
+    _hover_action_context = prefabs and { prefabs = prefabs, check = check } or nil
+end
+
+local function SetEventContext(prefabs, check)
+    _event_context = prefabs and { prefabs = prefabs, check = check } or nil
+end
+
+local function GetContextSets()
+    local action, event
+    local function add(t, pf)
+        if not pf then return end
+        t = t or {}
+        t[pf] = true
+        return t
+    end
+    -- 动作派生：工作/钓鱼等动画期间，本动作对应勋章
+    local prev_action = ActionUtil:GetLastActionId()
+    if prev_action and PlayerUtil:IsWorkingState() then
+        for _, grouptag in ipairs(ACTION_GROUPTAG_MAP[prev_action] or {}) do
+            local group = medal_groups[grouptag] or medal_groups[prefab_to_grouptag[grouptag]]
+            if group then
+                for _, pf in ipairs(group) do action = add(action, pf) end
+            else
+                action = add(action, grouptag)
+            end
+        end
+    end
+    -- 显式动作上下文：特殊联动、攻击链、动作触发的勋章
+    if _action_context and (not _action_context.check or _action_context.check()) then
+        for _, pf in ipairs(_action_context.prefabs) do action = add(action, pf) end
+    end
+    -- 悬停预览上下文：与主动作上下文并存，释放只清这一份
+    if _hover_action_context and (not _hover_action_context.check or _hover_action_context.check()) then
+        for _, pf in ipairs(_hover_action_context.prefabs) do action = add(action, pf) end
+    end
+    -- 海上踏水：踏水勋章为高优先级；融合箱内其他勋章仍走正常换入路径
+    if PlayerUtil:IsOnOcean(false) then
+        action = add(action, M.treadwater)
+    end
+    -- 环境事件：新事件覆盖旧事件
+    if _event_context and (not _event_context.check or _event_context.check()) then
+        for _, pf in ipairs(_event_context.prefabs) do event = add(event, pf) end
+    end
+    return action, event
+end
+
+local function GetContextLevel(prefab, action, event)
+    if action and action[prefab] then return 2 end
+    if event and event[prefab] then return 1 end
+    return 0
+end
+
+-- 统一优先级裁决：上下文等级 > medal_priority 档位（isfinal3 > 无耐久2 > 有耐久1）
 -- 返回 true 表示 prefabA 优先级高于 prefabB
 local function IsBetterMedal(prefabA, prefabB)
     if prefabA == prefabB then return false end
-    local ga = prefab_to_grouptag[prefabA]
-    local gb = prefab_to_grouptag[prefabB]
-    -- 不同组：仅由跨组主导规则裁决；无规则则不分优劣（保持原可替换行为）
-    if ga and gb and ga ~= gb then
-        local rules = PRIORITY_RULES
-        if rules[prefabA] and rules[prefabA][prefabB] then return true end
-        if rules[prefabB] and rules[prefabB][prefabA] then return false end
-        return false
-    end
-    -- 同组（或无组信息）：按档位数值 isfinal3 > 无耐久2 > 有耐久1 > 0
+    local action, event = GetContextSets()
+    local la = GetContextLevel(prefabA, action, event)
+    local lb = GetContextLevel(prefabB, action, event)
+    if la ~= lb then return la > lb end
+    -- 同级（含都无上下文）：按档位数值，只有更高档才顶掉低档
     local pa = medal_priority[prefabA] or 0
     local pb = medal_priority[prefabB] or 0
     return pa > pb
@@ -650,19 +696,6 @@ end
 -- 返回：true=已装备/已就绪，nil=无匹配（盒内等容器勋章可直接佩戴，无需取回）
 -- =============================================
 
--- 融合箱常驻勋章 prefab 集合（懒构建，BuildMedalGroups 之后首次调用）
-local _resident_prefabs = nil
-local function GetResidentPrefabs()
-    if _resident_prefabs == nil then
-        _resident_prefabs = {}
-        for _, gt in ipairs(RESIDENT_GROUPTAGS) do
-            for _, pf in ipairs(GetGroup(gt)) do
-                _resident_prefabs[pf] = true
-            end
-        end
-    end
-    return _resident_prefabs
-end
 -- =============================================
 -- 攻击链相关勋章集合（换出腾位时排除——战斗时不可换出战斗勋章）
 -- 含分组勋章与独立攻击勋章；皮肤/刻印变体经 GetEffectivePrefab 归一后同样命中
@@ -689,49 +722,16 @@ local function GetAttackPrefabSet()
     return _attack_prefabs
 end
 
--- 计算上下文动态优先级提升集合（供 PickRemovableContent 使用）
--- 按"上下文相关勋章→elevated(100)"统一优先级，取代分散的 target_set/elevated_set 冗余逻辑
--- @param is_attack: true=攻击链上下文（attack_prefabs 加入 elevated）
--- @return elevated_set
-local function _ComputeContextElevation(is_attack)
-    local elevated = {}
-
-    -- 工作动画期间：当前工作勋章动态优先级最高
-    local prev_action = ActionUtil:GetLastActionId()
-    if not is_attack and prev_action and ThePlayer and ThePlayer.sg
-        and (ThePlayer.sg:HasStateTag("working") or ThePlayer.sg:HasStateTag("fishing")
-            or ThePlayer.sg:HasStateTag("doing") or ThePlayer.sg:HasStateTag("busy")) then
-        local grouptags = ACTION_GROUPTAG_MAP[prev_action]
-        if grouptags then
-            for _, gt in ipairs(grouptags) do
-                local group = medal_groups[gt] or medal_groups[prefab_to_grouptag[gt]]
-                if group then
-                    for _, pf in ipairs(group) do
-                        elevated[pf] = true
-                    end
-                else
-                    elevated[gt] = true
-                end
-            end
-        end
-    end
-
-    -- 攻击链上下文：攻击勋章加入 elevated
-    if is_attack then
-        for pf in pairs(GetAttackPrefabSet()) do
-            elevated[pf] = true
-        end
-    end
-
-    return elevated
+local function GetAttackPrefabList()
+    local list = {}
+    for pf in pairs(GetAttackPrefabSet()) do list[#list + 1] = pf end
+    return list
 end
 
--- 判断勋章是否为可换出内容：非常驻（速度/噬魂）、非硬保护集
+-- 判断勋章是否为可换出内容：非硬保护集（海上踏水仍保留安全保护）
 local function IsRemovableContent(slot_item, target_set)
     if not slot_item or not slot_item.prefab then return false end
-    if GetResidentPrefabs()[slot_item.prefab] then return false end
     local eff = GetEffectivePrefab(slot_item)
-    if GetResidentPrefabs()[eff] then return false end  -- 刻印变体按有效 prefab 判常驻
     -- 海上守护：踏水勋章不得被任何勋章从融合箱换出
     if PlayerUtil:IsOnOcean(false) and slot_item.prefab == M.treadwater then
         return false
@@ -742,7 +742,6 @@ end
 -- 战斗勋章换出档位（懒构建，BuildMedalGroups 之后首次调用）：
 -- 战斗勋章换出档位：数值越大越后换出，档位与攻击链顺序相反
 -- 前置条件不满足 → 降为非战斗勋章（优先被换出），避免无效占用融合箱槽位
--- 速度/噬魂为常驻勋章（RESIDENT_GROUPTAGS），由 IsRemovableContent 保护，不参与档位排序
 local _combat_evict_rank = nil
 local function GetCombatEvictRank(pf)
     if _combat_evict_rank == nil then
@@ -773,15 +772,14 @@ local function GetCombatEvictRank(pf)
     local shadowmagic_pf = M.shadowmagic
     local silence_pf = M.silence
     if pf == bathingfire_pf then
-        if not ThePlayer or not ThePlayer:HasTag("has_origin_medal") then return nil end
-        local body = InventoryUtil:FindEquipped(function(item)
+        if not PlayerUtil:HasTag(ThePlayer, "has_origin_medal") then return nil end
+        if not InventoryUtil:HasEquipped(function(item)
             return item and MEDAL.BATHINGFIRE_ARMORS[item.prefab]
-        end)
-        if not body then return nil end
+        end) then return nil end
     elseif pf == shadowmagic_pf then
         if not InventoryUtil:HasEquipped(function(item)
             -- 方尖锏：shadowlevel 也被暗影魔法勋章自身携带，叠加 weapon 才区分得开
-            return item and item:HasTag("shadowlevel") and item:HasTag("weapon")
+            return ItemUtil:HasTag(item, "shadowlevel") and ItemUtil:HasTag(item, "weapon")
         end) then return nil end
     elseif pf == silence_pf then
         if not ThePlayer or not ThePlayer:HasOriginMedal("mime") then return nil end
@@ -789,13 +787,13 @@ local function GetCombatEvictRank(pf)
     return rank
 end
 
--- 从已佩戴融合箱中挑选可换出勋章：非战斗勋章按 medal_priority 低→高换出；
--- 无非战斗勋章可换时，战斗勋章按攻击链档位低→高换出（速度兜底最先，女武神最后）
--- 常驻勋章（速度/噬魂）不换；联动目标不换
--- target_prefabs: 硬保护集（不可换出）；elevated_prefabs: 动态优先级提升至 100（最高，仅当无其他选择时才换出）
+-- 从已佩戴融合箱中挑选可换出勋章：只按 medal_priority 低→高换出；
+-- 战斗勋章按攻击链档位（11-19）后于非战斗勋章换出，同级按槽位倒序。
+-- 上下文等级高于候选的箱内勋章不可换出（action > event > 无上下文）。
+-- target_prefabs: 硬保护集（不可换出，如配方前置）；occupied: 批量预算占用的槽位
+-- candidate: 待换入勋章的有效 prefab
 -- 返回 item, slot（找不到返回 nil）
--- occupied: 可选集合（批量预算时传入），标记已被批量计划占用的槽位，这些槽不能再选作 victim 源
-local function PickRemovableContent(box, target_prefabs, elevated_prefabs, occupied)
+local function PickRemovableContent(box, target_prefabs, occupied, candidate)
     if not box or not IsFusionBox(box) then return nil end
     -- 仅已装备融合箱 classified 已同步，可读取内容实体
     local container = box.replica and box.replica.container
@@ -806,10 +804,8 @@ local function PickRemovableContent(box, target_prefabs, elevated_prefabs, occup
     for _, pf in pairs(target_prefabs or {}) do
         target_set[pf] = true
     end
-    local elevated_set = {}
-    for _, pf in pairs(elevated_prefabs or {}) do
-        elevated_set[pf] = true
-    end
+    local action, event = GetContextSets()
+    local cand_level = candidate and GetContextLevel(candidate, action, event) or 0
 
     local best_item = nil
     local best_slot = nil
@@ -818,15 +814,12 @@ local function PickRemovableContent(box, target_prefabs, elevated_prefabs, occup
         if occupied and occupied[slot] then return end
         if not IsRemovableContent(slot_item, target_set) then return end
         local eff = GetEffectivePrefab(slot_item)
-        -- 动态优先级：elevated 勋章优先级最高（100），其次战斗勋章(11-19)，最后非战斗(0-3)
-        local pri
-        if elevated_set[eff] or elevated_set[slot_item.prefab] then
-            pri = 100
-        else
-            local combat_rank = GetCombatEvictRank(eff)
-            pri = combat_rank and (10 + combat_rank)
-                or medal_priority[eff] or medal_priority[slot_item.prefab] or 0
-        end
+        local slot_level = GetContextLevel(eff, action, event)
+        -- 上下文等级高于候选 → 不可换出；同级（含都无上下文）按档位换出
+        if slot_level > cand_level then return end
+        local combat_rank = GetCombatEvictRank(eff)
+        local pri = combat_rank and (10 + combat_rank)
+            or medal_priority[eff] or medal_priority[slot_item.prefab] or 0
         -- 同优先级按容器 slot 倒序替换（高 slot 先被换出，工作勋章通常在最后一格）
         if pri < best_priority or (pri == best_priority and slot > (best_slot or 0)) then
             best_priority = pri
@@ -918,9 +911,7 @@ local function SwapMedalIntoTargetBox(origin, target, dst_slot, victim, on_done,
         local cursor = InventoryUtil:GetActiveItem()
         if slot_item and slot_item.GUID == target.GUID and cursor == nil then
             -- 本源融合缓存作废：swap 不触发 medal_infodirty，下次读取直接重建
-            if _fusion_cache and origin.GUID then
-                _fusion_cache[origin.GUID] = nil
-            end
+            InvalidateFusionCache(origin.GUID)
             if on_done then on_done(true) end
         else
             -- 失败多为自愈式"无事发生"（原子拒绝）；少数情况光标残留（终段 Put 被拒），放回目标源槽清理。
@@ -977,9 +968,7 @@ local function BatchSwapMedalsIntoTargetBox(target, plans, on_done)
                     end
                 end
             end
-            if _fusion_cache and target.GUID then
-                _fusion_cache[target.GUID] = nil
-            end
+            InvalidateFusionCache(target.GUID)
             if on_done then on_done(true) end
         end)
     end
@@ -1010,7 +999,7 @@ end
 
 -- =============================================
 -- 把零散攻击勋章直换入佩戴中的融合箱
--- 统一优先级：通过 _ComputeContextElevation(true) 获得上下文 elevated 集
+-- 优先级：action 上下文保护 + medal_priority / 攻击链档位换出
 -- 返回 true=已在内/已换入；false=无法换入
 local function SwapMedalIntoEquippedBox(prefabs)
     local equipped = GetEquippedMedal()
@@ -1039,9 +1028,8 @@ local function SwapMedalIntoEquippedBox(prefabs)
     local dst_slot = FindEmptySlotInContainer(container)
     local victim = nil
     if not dst_slot then
-        -- 统一优先级：攻击勋章 + 植物丰收组合 elevated(100)，非战斗勋章(0-3)优先换出
-        local elevated = _ComputeContextElevation(true)
-        victim, dst_slot = PickRemovableContent(equipped, {}, elevated)
+        -- 上下文保护 + 档位换出：非战斗优先，战斗勋章按攻击链档位低→高换出
+        victim, dst_slot = PickRemovableContent(equipped, {}, nil, GetEffectivePrefab(target))
         if not victim or not dst_slot then return false end
     end
 
@@ -1069,24 +1057,19 @@ local function IsMedalActive(prefabs, equipped)
     return MatchesAny(equipped, prefabs)
 end
 
+-- prefab 入参归一：字符串包成单元素数组；其他形态原样返回（nil 由调用方处理）
+local function NormalizePrefabs(prefabs)
+    if type(prefabs) == "string" then return { prefabs } end
+    return prefabs
+end
+
 local function AutoEquipItem(prefabs, slot, no_fusion)
-    if type(prefabs) == "string" then prefabs = {prefabs} end
-    if #prefabs == 0 then return nil end
+    prefabs = NormalizePrefabs(prefabs)
+    if not prefabs or #prefabs == 0 then return nil end
 
     -- 切勋章时补取一次（只取数据）：读取路径常被 no_fusion 等分支跳过，箱子会一直等不到请求
     if slot == EQUIPSLOTS.MEDAL then
         PrimeFusionInfo()
-    end
-    -- 海上守卫：仅"真在水中无船且无踏水保护"时阻断切换。
-    -- 在船上（海洋地皮、有平台）或踏水行走（足下为海、踏水勋章生效）时放行——否则：
-    --   1) 船上采海带(bullkelp_plant)被误判为海洋而完全无法切手杖/勋章；
-    --   2) 踏水行走时融合箱含踏水本可正常切换其它勋章（丰收等），被一刀切阻断，
-    --      与"融合含踏水不整箱锁定、箱内其它勋章按优先级正常切换"预设不符。
-    -- 踏水保护 = 单踏水佩戴 或 佩戴融合箱含踏水（踏水生效则不会落水，可安全切换其它槽位/勋章）。
-    if PlayerUtil:IsOnOcean(true) then
-        local med = GetEquippedMedal()
-        local tw_safe = med and (med.prefab == M.treadwater or IsPrefabInFusion(med, M.treadwater))
-        if not tw_safe then return nil end
     end
 
     local item
@@ -1109,6 +1092,15 @@ local function AutoEquipItem(prefabs, slot, no_fusion)
             end
         end
         if equipped then
+            -- action 硬闸只管单枚佩戴：工作勋章本身不能被换下。
+            -- 融合箱不在这里整箱拦截，否则浴火/蓝晶连"换掉箱内其他低档勋章"都做不到；
+            -- 箱内保护由 PickRemovableContent 的上下文等级逐槽裁决。
+            local action_set = GetContextSets()
+            local cand_eff = GetEffectivePrefab(item)
+            if action_set and not action_set[cand_eff]
+                and action_set[GetEffectivePrefab(equipped)] then
+                return true
+            end
             -- 海上守护：踏水勋章优先级最高。单踏水不可被任何勋章换下（落水）；
             --   融合含踏水不做整箱锁定——融合箱留槽位、箱内其他勋章仍按优先级正常切换（走下方 insert 路径），
             --   仅由 IsRemovableContent 保证箱内踏水不作换出 victim，整体替换由下方 Equip 前守卫拦截。
@@ -1169,18 +1161,16 @@ local function AutoEquipItem(prefabs, slot, no_fusion)
 
                 InventoryUtil:SendEquipAction(ACTIONS.WEARMEDAL, item, "workshop-1909182187")
             else
-                -- 箱满：统一优先级策略
+                -- 箱满：上下文等级保护 + 基础档位换出
                 -- 基础优先级：非战斗 0-3 → 战斗 11-19（档位低者先换出）
-                -- 动态提升：上下文相关勋章 elevated(100)，仅无其他选择时换出
                 -- 同优先级按容器 slot 倒序替换（高 slot 先被换出）
-                -- 常驻勋章（速度/噬魂）由 IsRemovableContent 保护，永不会换出
-                local elevated = _ComputeContextElevation(false)
-                local victim, victim_slot = PickRemovableContent(equipped, {}, elevated)
+                local victim, victim_slot = PickRemovableContent(equipped, {}, nil, GetEffectivePrefab(item))
                 if victim and victim_slot then
                     SwapMedalIntoTargetBox(equipped, item, victim_slot, victim, nil)
                 else
-                    -- 无可换出内容：退回 WEARMEDAL（勋章模组自行处理顶替）
-                    InventoryUtil:SendEquipAction(ACTIONS.WEARMEDAL, item, "workshop-1909182187")
+                    -- 无安全 victim（槽内全是更高上下文勋章）：不强行 WEARMEDAL，
+                    -- 否则勋章模组自行顶替会把钓鱼等工作勋章换掉
+                    return true
                 end
             end
         end
@@ -1190,7 +1180,7 @@ local function AutoEquipItem(prefabs, slot, no_fusion)
     -- 海上守护：融合箱含踏水时，不可被整体替换为不含踏水的勋章/融合箱（否则踏水下槽→落水）
     --   箱内其他勋章的切换走上方 insert 路径，不受影响
     if slot == EQUIPSLOTS.MEDAL and PlayerUtil:IsOnOcean(false)
-       and IsPrefabInFusion(equipped, M.treadwater) then
+        and IsPrefabInFusion(equipped, M.treadwater) then
         local item_keeps_tw = item.prefab == M.treadwater
             or IsPrefabInFusion(item, M.treadwater)
         if not item_keeps_tw then
@@ -1228,8 +1218,8 @@ end
 -- 满足：① 本源已佩戴且(目标散装可融合入 或 已在箱内)；② 库存某 origin 融合箱含有目标(可切换佩戴该箱)。
 -- 若目标仅存在于非本源融合箱内，无法跨融合装备 → 返回 false（视为不满足前置，不显示动作）。
 local function IsOriginSatisfied(prefabs)
-    if type(prefabs) == "string" then prefabs = {prefabs} end
-    if #prefabs == 0 then return false end
+    prefabs = NormalizePrefabs(prefabs)
+    if not prefabs or #prefabs == 0 then return false end
     local equipped = GetEquippedMedal()
     if equipped and equipped.prefab == M.origin and IsFusionBox(equipped) then
         -- 本源已佩戴：散装目标可融合入；或目标已在箱内
@@ -1260,16 +1250,9 @@ local function GetMedalPrefabsForAction(action_id)
     BuildActionGroupMap()
     local groups = ACTION_GROUPTAG_MAP[action_id]
     if not groups then return nil end
-    local prefabs = {}
-    for _, grouptag in ipairs(groups) do
-        local g = GetGroup(grouptag)
-        if g then
-            for _, pf in ipairs(g) do
-                prefabs[#prefabs + 1] = pf
-            end
-        end
-    end
-    return #prefabs > 0 and prefabs or nil
+    -- GetGroup 已支持 table 入参，按组顺序拼接 prefab
+    local prefabs = GetGroup(groups)
+    return prefabs ~= nil and #prefabs > 0 and prefabs or nil
 end
 
 if _mec then
@@ -1409,8 +1392,7 @@ local _attack_chain_running = false
 -- 战斗时把非战斗勋章逐枚换出直至无档可换；档位已就绪则跳过继续（把剩余非战斗勋章也换出去）
 -- 通用批量换入链：预算所有档连线（模拟 stop/skip/ready），一次性连发+统一终检
 -- target_set：不可换出的保护勋章集合（攻击链 {}，本源组合 combo_set）
--- is_attack：true=攻击上下文（_ComputeContextElevation(true)），false=非攻击（本源组合）
-local function StepAttackTiers(tiers, target_set, is_attack)
+local function StepAttackTiers(tiers, target_set)
     local equipped = GetEquippedMedal()
     if not (equipped and IsFusionBox(equipped)) then
         _attack_chain_running = false
@@ -1423,11 +1405,9 @@ local function StepAttackTiers(tiers, target_set, is_attack)
     end
     local actual = ReadFusionContents(equipped)
     local occupied = {}
-    if actual then for slot in pairs(actual) do occupied[slot] = true end end
 
     -- 预算连线：逐档模拟 stop/skip/ready，分配 src/dst/victim（标记 occupied 防同槽冲突）
     local plans = {}
-    local elevated = _ComputeContextElevation(is_attack ~= false)
     for _, t in ipairs(tiers) do
         if t.stop then
             if t.stop() then break end
@@ -1443,7 +1423,7 @@ local function StepAttackTiers(tiers, target_set, is_attack)
                 local dst_slot = FindEmptySlotInContainer(container, occupied)
                 local victim = nil
                 if not dst_slot then
-                    victim, dst_slot = PickRemovableContent(equipped, target_set or {}, elevated, occupied)
+                    victim, dst_slot = PickRemovableContent(equipped, target_set or {}, occupied, GetEffectivePrefab(target))
                 end
                 if dst_slot then
                     local src_replica, src_slot, src_kind = InventoryUtil:FindItemContainer(target)
@@ -1476,7 +1456,7 @@ end
 -- has_origin_medal 只有 origin_certificate 的 onequipfn 会加（multivariate_certificate.lua:82），
 -- 普通融合箱加了也没有；它也是源模组 HasOriginMedal 的前提（medal_hook.lua:871）
 local function EquipCombo(prefabs, with_harvest, origin_only, protect_prefabs)
-    if origin_only and (ThePlayer == nil or not ThePlayer:HasTag("has_origin_medal")) then return end
+    if origin_only and not PlayerUtil:HasTag(ThePlayer, "has_origin_medal") then return end
 
     -- 过滤 nil（GetFinalPrefab 可能拿不到终档）
     local list = {}
@@ -1556,41 +1536,43 @@ local ATTACK_TIERS = {
     { prefabs = { M.bee_king }, no_fusion = true },
     -- 暗影魔法勋章（手持方尖锏时佩戴，含皮肤）
     { prefabs = { M.shadowmagic }, no_fusion = true,
-      skip = function()
-          return InventoryUtil:FindEquipped(function(i)
-              return i and i:HasTag("shadowlevel") and i:HasTag("weapon")
-          end) == nil
-      end },
+        skip = function()
+            return not InventoryUtil:HasEquipped(function(i)
+                return ItemUtil:HasTag(i, "shadowlevel") and ItemUtil:HasTag(i, "weapon")
+            end)
+        end },
     -- 浴火：仅装备本源(has_origin_medal) + 穿晶甲时纳入战斗序列（仅融合箱路径）
     { prefabs = { M.bathingfire }, no_fusion = true, fusion_only = true,
-      skip = function()
-          if not ThePlayer:HasTag("has_origin_medal") then return true end
-          local body = InventoryUtil:FindEquipped(function(i) return i and MEDAL.BATHINGFIRE_ARMORS[i.prefab] end)
-          return not body
-      end },
+        skip = function()
+            if not PlayerUtil:HasTag(ThePlayer, "has_origin_medal") then return true end
+            return not InventoryUtil:HasEquipped(function(i)
+                return i and MEDAL.BATHINGFIRE_ARMORS[i.prefab]
+            end)
+        end },
     -- 触手勋章（仅按优先级，无目标过滤）
     { prefabs = { M.tentacle }, no_fusion = true },
     -- 沉默：需本源前置，主动换入以累积伤害（不满足跳过，避免非本源无效换入）（仅融合箱路径）
     { prefabs = { M.silence }, no_fusion = true, fusion_only = true,
-      skip = function() return not ThePlayer:HasOriginMedal("mime") end },
+        skip = function() return not ThePlayer:HasOriginMedal("mime") end },
     -- 浴火已就绪判定：仅本源含浴火 + 穿晶甲 → 终止（仅融合箱路径）
     { fusion_only = true,
-      stop = function()
-          if ThePlayer:HasTag("has_origin_medal") and ThePlayer:HasOriginMedal("has_bathfire_medal") then
-              local body = InventoryUtil:FindEquipped(function(i) return i and MEDAL.BATHINGFIRE_ARMORS[i.prefab] end)
-              return body ~= nil
-          end
-          return false
-      end },
+        stop = function()
+            if PlayerUtil:HasTag(ThePlayer, "has_origin_medal") and ThePlayer:HasOriginMedal("has_bathfire_medal") then
+                return InventoryUtil:HasEquipped(function(i)
+                    return i and MEDAL.BATHINGFIRE_ARMORS[i.prefab]
+                end)
+            end
+            return false
+        end },
     -- 沉默：本源含沉默 → 伤害累积已生效，终止（不切任何勋章）
     { prefabs = { M.silence }, no_fusion = true,
-      stop = function() return ThePlayer:HasOriginMedal("mime") or false end },
+        stop = function() return ThePlayer:HasOriginMedal("mime") or false end },
     -- 速度组兜底
     { prefabs = GetGroup("speedMedal"), no_fusion = true },
 }
 
 local function HandleAttackChain(target, medal_slot)
-    local equipped = InventoryUtil:GetEquippedItem(medal_slot)
+    local equipped = GetEquippedMedal()
     if equipped and IsFusionBox(equipped) then
         StartAttackTierChain(ATTACK_TIERS)
         return
@@ -1609,11 +1591,15 @@ end
 -- 根据攻击目标自动切换勋章（共享逻辑：HandleAction + GetAttackTarget 共用）
 local function HandleAttackTarget(target, medal_slot)
     if not target or not target:IsValid() then return end
+    -- 攻击上下文：工作/攻击互斥，攻击期间整组攻击勋章为 action 最高级
+    SetActionContext(GetAttackPrefabList(), function()
+        return PlayerUtil:IsAttackingState() or ActionUtil:GetLastActionId() == "ATTACK"
+    end)
     if ARREST_TARGET_PREFABS[target.prefab] then
         -- 单勋章情况下打两种坎普斯只装备逮捕/正义（获取掉落物）：
         -- 佩戴融合勋章时不整体切换（箱内逮捕/正义击杀时经勋章模组自动生效），
         -- 查找也排除融合勋章（不因坎普斯把整个融合箱拖出来装备）
-        local equipped = InventoryUtil:GetEquippedItem(medal_slot)
+        local equipped = GetEquippedMedal()
         if equipped and IsFusionBox(equipped) then
             -- 佩戴融合箱：不整体切换（箱内正义击杀时经勋章模组自动生效），
             -- 箱内缺正义时把零散正义换入箱内
@@ -1640,6 +1626,7 @@ local function BuildMedalGroups()
     if not MEDAL_DEFS then
         return
     end
+    final_prefab_by_grouptag = {}
     for name, def in pairs(MEDAL_DEFS) do
         local grouptag = def.grouptag or name
         if not medal_groups[grouptag] then
@@ -1649,6 +1636,7 @@ local function BuildMedalGroups()
         prefab_to_grouptag[name] = grouptag
         -- 优先级：isfinal(3) > 无耐久(2) > 有耐久(1)
         if def.isfinal then
+            final_prefab_by_grouptag[grouptag] = name
             medal_priority[name] = 3
         elseif not def.maxuses then
             medal_priority[name] = 2
@@ -1656,27 +1644,6 @@ local function BuildMedalGroups()
             medal_priority[name] = 1
         end
     end
-
-    -- =============================================
-    -- 动态构建 PRIORITY_RULES（按 MEDAL_DEFS 组展开为 prefab→prefab 映射）
-    -- =============================================
-
-    -- 将组规则展开为 prefab→prefab 映射
-    -- @skip_final: true=排除 isfinal 勋章（满级后允许切换到目标勋章）
-    local function _buildGroupRule(src_tag, target_prefab, skip_final)
-        local g = medal_groups[src_tag]
-        if not g then return end
-        for _, p in ipairs(g) do
-            if not skip_final or medal_priority[p] ~= 3 then
-                PRIORITY_RULES[p] = { [target_prefab] = true }
-            end
-        end
-    end
-
-    -- chefMedal: cook/chef > harvest（headchef[isfinal]不覆盖，允许满级切丰收）
-    _buildGroupRule("chefMedal", M.harvest, true)
-    -- plantMedal: plant/transplant > harvest（植物组全勋章覆盖丰收，含 isfinal transplant）
-    _buildGroupRule("plantMedal", M.harvest, false)
 
 end
 
@@ -1721,18 +1688,32 @@ local function HandlePickAction(buffaction)
         return
     end
 
-    -- 食人花手杖：手部装备，独立于勋章槽位，不影响下方勋章切换
+    -- 食人花手杖：手部装备，独立于勋章槽位，与勋章联动并行，不参与二选一
     if IsHarvestableTarget(target) or target:HasTag("thorny") or target:HasTag("farm_plant") then
         AutoEquipLureplantRod()
     end
 
-    -- 带刺植物（仙人掌、玫瑰等）：免伤来自植物勋章的 bramble_resistant，
-    -- 组内另一枚虫木勋章没有该标签，故指定组内的 final 而非整组
+    -- 带刺植物（仙人掌、玫瑰等）：手杖(手部)与勋章(勋章槽)并行切换。
+    -- 有融合箱走联动：虫木(bramble_resistant 免伤)+丰收(medal_fastpicker 快采)一起换入箱内；
+    -- 无融合箱时勋章槽只能戴一枚，优先虫木免伤，无虫木才退而求其次切丰收快采
     if target:HasTag("thorny") then
         local transplant = GetFinalPrefab("plantMedal")
-        if transplant and FindMedal({transplant}) then
+        local equipped_medal = GetEquippedMedal()
+        local action_medals = {}
+        if equipped_medal and IsFusionBox(equipped_medal) then
+            action_medals = { transplant, M.harvest }
+            EquipCombo(action_medals)
+        elseif transplant and FindMedal({transplant}) then
+            action_medals = { transplant }
             AutoEquipMedal(transplant)
+        elseif FindMedal({M.harvest}) then
+            action_medals = { M.harvest }
+            AutoEquipMedal(M.harvest)
         end
+        -- 联动也算工作：PICK 的 doing/busy 期间保护这几枚，动作结束自动失效
+        SetActionContext(action_medals, function()
+            return PlayerUtil:IsShortActionState()
+        end)
         return
     end
 
@@ -2034,20 +2015,43 @@ local function HandleAction(buffaction)
     --    故规则表里有声明的动作直接跳过练级分支，只走它自己的能力规则。
     local grouptags = (MEDAL_ACTION_RULES[action_id] == nil) and ACTION_GROUPTAG_MAP[action_id] or nil
     if grouptags then
+        -- 新动作到来即结束上一个 action 上下文（WALKTO 不进此分支，不会打断工作）
+        SetActionContext(nil, nil)
+        local action_medals = {}
+        local function register_action(medals)
+            if not medals then return end
+            for _, pf in ipairs(medals) do
+                action_medals[#action_medals + 1] = pf
+            end
+        end
+        local function collect(medals)
+            if not medals then return end
+            AutoEquipMedal(medals)
+        end
         for _, grouptag in ipairs(grouptags) do
             if grouptag == "plantMedal" then
                 if not buffaction.invobject and action_id ~= "GRAFTING_TREE" then
                 elseif action_id == "GRAFTING_TREE" and not IsGroupMaxed("plantMedal") then
                 else
-                    AutoEquipMedal(GetGroup(grouptag))
+                    register_action(GetGroup(grouptag))
+                    collect(GetGroup(grouptag))
                 end
             elseif grouptag == "speedMedal" then
-                if not GLOBAL.TheInput:IsControlPressed(GLOBAL.CONTROL_ATTACK) then
-                    AutoEquipMedal(GetGroup(grouptag))
+                -- 移动(WALKTO)只切速度勋章，不注册主动作上下文，否则走路会顶掉工作上下文
+                if not PlayerUtil:IsControlPressed(CONTROL_ATTACK) then
+                    collect(GetGroup(grouptag))
                 end
             else
-                AutoEquipMedal(GetLevelingPrefabs(grouptag))
+                -- 练级只换最低档，但保护必须覆盖整组：当前佩戴的可能是满级档
+                register_action(GetGroup(grouptag))
+                collect(GetLevelingPrefabs(grouptag))
             end
+        end
+        -- action 上下文 = 最近一次动作触发的勋章组，直到下一次动作来接管。
+        -- 不按 SG/buffered 存活时间判定：实测岩浆池钓鱼点火/过热时两者都已结束，
+        -- 但玩家仍在钓鱼流程中，环境勋章不该换下工作勋章。
+        if #action_medals > 0 then
+            SetActionContext(action_medals)
         end
     elseif table.contains(MEDAL.HANDY_ACTIONS, action_id) then
         AutoEquipHandyCraftMedal()
@@ -2115,10 +2119,7 @@ local function ResolveConfigMedals(cfg)
     if type(medals) == "function" then
         medals = medals()
     end
-    if type(medals) == "string" then
-        medals = { medals }
-    end
-    return medals or {}
+    return NormalizePrefabs(medals) or {}
 end
 
 local HOLD_ITEM_TARGET_CONFIG = {
@@ -2176,15 +2177,14 @@ local ACTIVE_ITEM_MEDAL_CONFIG = {
     },
 }
 
-local hover_task = nil
 local hover_is_active = false
 local hover_worn_medal = nil  -- 悬停时佩戴进融合容器的勋章（移开时用TAKEOFFMEDAL摘除）
+local hover_suppressed = false  -- 点击提交后抑制重入，直到鼠标离开目标或换手持物
+local hover_last_active_guid = nil
 
 local function StopHoverTask(norevert)
-    if hover_task then
-        hover_task:Cancel()
-        hover_task = nil
-    end
+    -- norevert=点击提交：勋章已交给动作流程，抑制下一帧在原地又预切一次
+    if norevert then hover_suppressed = true end
     if not norevert and hover_is_active then
         -- 摘除悬停时佩戴进融合容器的勋章
         local worn = hover_worn_medal
@@ -2195,24 +2195,40 @@ local function StopHoverTask(norevert)
         InventoryUtil:RestoreEquipContext(EQUIPSLOTS.MEDAL)
     end
     hover_is_active = false
+    SetHoverActionContext(nil, nil)
 end
 
 -- 8. 风暴/瘴气：进入时装备复眼勋章，离开时回退原勋章
 local _hazard_active = false
 -- ItemUtil.IsGoggle 是冒号定义，直接传引用会恒返回 false，必须包闭包
 local function IsGoggleEquipped()
-    return InventoryUtil:FindEquipped(function(item) return ItemUtil:IsGoggle(item) end) ~= nil
+    return InventoryUtil:HasEquipped(function(item) return ItemUtil:IsGoggle(item) end)
 end
+-- 蓝晶帽已提供降温/烧伤免疫：过热与烧伤事件优先用它，不切蓝晶/浴火勋章
+local function IsBlueCrystalHatEquipped()
+    return InventoryUtil:HasEquipped(function(item)
+        return item ~= nil and item.prefab == "hat_blue_crystal"
+    end)
+end
+
 local function EnterHazard()
+    -- 夏季过热+风暴优先交给自动衣服切护目镜，不用复眼勋章
+    if PlayerUtil:IsOverheating() then return end
     if IsGoggleEquipped() then return end  -- autocloth 已穿戴护目镜 → 无需复眼勋章
     if not _hazard_active then
         InventoryUtil:SaveEquipContext(EQUIPSLOTS.MEDAL)
         _hazard_active = true
     end
+    SetEventContext({M.ommateum}, function() return PlayerUtil:IsInStorm() or PlayerUtil:IsInMiasma() end)
     AutoEquipMedal({M.ommateum})
 end
 local function LeaveHazard(_, player)
     if _hazard_active and not PlayerUtil:IsInStorm(player) and not PlayerUtil:IsInMiasma(player) then
+        -- 若温度/烧伤事件上下文仍在，不误清（风暴可能先于过热结束）
+        if not PlayerUtil:IsOverheating() and not PlayerUtil:IsTakingFireDamage()
+            and not PlayerUtil:IsFreezing() then
+            SetEventContext(nil, nil)
+        end
         InventoryUtil:RestoreEquipContext(EQUIPSLOTS.MEDAL)
         _hazard_active = false
     end
@@ -2254,7 +2270,12 @@ local function Init(PlayerController, inst)
     StopHoverTask(true)
     hover_is_active = false
     hover_worn_medal = nil
+    hover_suppressed = false
+    hover_last_active_guid = nil
     _hazard_active = false
+    SetEventContext(nil, nil)
+    SetActionContext(nil, nil)
+    SetHoverActionContext(nil, nil)
 
     -- 单世界判定：主机无洞穴时 ismastersim 为 true（参考 autocontainer.lua）
     IsMasterSim = WorldUtil:IsMasterSim()
@@ -2330,7 +2351,7 @@ local function Init(PlayerController, inst)
                 skip_doaction = true
                 StopHoverTask(true)  -- 停止悬停检测，但不切回（勋章已切到目标），由已有的 HandleAction 逻辑处理切回
             else
-                -- 点击即提交：hover 已预切勋章时（hover_is_active），停止 hover_task 且不切回。
+                -- 点击即提交：hover 已预切勋章时（hover_is_active），停止悬停监控且不切回。
                 -- 否则角色走向远处目标途中，摄像机/角色移动使鼠标相对目标偏移，
                 -- hover tick 会误判 is_target=false 而在动作执行前提前切回勋章。
                 -- 勋章保留，交由后续动作逻辑（HandleAction / newactiveitem）按现成记忆逻辑管理。
@@ -2448,65 +2469,70 @@ local function Init(PlayerController, inst)
     end
 
     -- 3. 手持物品 → 鼠标悬停目标 → 预切勋章，移开/放下 → 切回
-    -- 覆盖 HOLD_ITEM_TARGET_CONFIG 全部条目：研磨物→研磨站、种子→耕地、空白/融合→地面空白/融合
-    -- 点击触发动作后停止 hover_task，不再管理切回，由已有的 HandleAction 逻辑处理
-    -- 三条 testfn 互斥（可研磨调料 / 农场植物种子 / 空白融合勋章），取第一条命中的即可
-    InventoryEventService:On(InventoryEventService.EVENT.ACTIVE_CHANGED, function()
-        local item = InventoryUtil:GetActiveItem()
-        if not item then StopHoverTask() return end
-
+    -- 接入 ActionUtil 通道 D（DoGetMouseActions）：官方每帧计算鼠标动作时顺带判定命中，
+    -- 三条 testfn 互斥（可研磨调料 / 农场植物种子 / 空白融合勋章），取第一条命中的即可。
+    ActionUtil:RegisterMouseActionModifier(inst, function(self, position, target, lmb, rmb)
+        local active = ThePlayer and InventoryUtil:GetActiveItem()
         local cfg = nil
-        for _, c in ipairs(HOLD_ITEM_TARGET_CONFIG) do
-            if c.testfn(item) then cfg = c break end
+        if active then
+            for _, c in ipairs(HOLD_ITEM_TARGET_CONFIG) do
+                if c.testfn(active) then cfg = c break end
+            end
         end
-        if not cfg then StopHoverTask() return end
-        if hover_task then return end
+        local guid = active and active.GUID or nil
+        if guid ~= hover_last_active_guid then
+            hover_last_active_guid = guid
+            hover_suppressed = false
+        end
+        if not cfg then
+            StopHoverTask()
+            return lmb, rmb
+        end
 
-        hover_is_active = false
-        hover_task = inst:DoPeriodicTask(3 * FRAMES, function()
-            local active = ThePlayer and InventoryUtil:GetActiveItem()
-            if not active or not cfg.testfn(active) then StopHoverTask() return end
+        -- 悬停检测：地皮类走世界坐标，实体类走鼠标下实体（由 cfg 决定用哪个）
+        local is_target = false
+        if cfg.worldfn then
+            local pos = position or (TheInput and TheInput:GetWorldPosition())
+            is_target = pos ~= nil and cfg.worldfn(pos)
+        elseif cfg.matchfn then
+            local ent = TheInput and TheInput:GetWorldEntityUnderMouse()
+            is_target = ent ~= nil and ent:IsValid() and cfg.matchfn(ent)
+        end
 
-            -- 悬停检测：地皮类走世界坐标，实体类走鼠标下实体（由 cfg 决定用哪个）
-            local is_target = false
-            if cfg.worldfn then
-                local pos = TheInput:GetWorldPosition()
-                is_target = pos ~= nil and cfg.worldfn(pos)
-            elseif cfg.matchfn then
-                local ent = TheInput:GetWorldEntityUnderMouse()
-                is_target = ent ~= nil and ent:IsValid() and cfg.matchfn(ent)
+        -- 点击提交后抑制原地重入，直到鼠标离开目标
+        if hover_suppressed then
+            if not is_target then hover_suppressed = false end
+            return lmb, rmb
+        end
+
+        if is_target and not hover_is_active then
+            -- 换入：AutoEquipItem 的融合插入分支与攻击链同一套优先级策略
+            -- （空槽直接放；箱满按上下文等级 + PickRemovableContent 挑受害者）
+            local medals = ResolveConfigMedals(cfg)
+            InventoryUtil:SaveEquipContext(EQUIPSLOTS.MEDAL)
+            AutoEquipMedal(medals)
+            -- 记下箱内那枚，移开时摘除
+            local equipped = GetEquippedMedal()
+            for _, mp in ipairs(medals) do
+                local found = FindItemInFusion(equipped, mp)
+                if found then hover_worn_medal = found break end
             end
-
-            if is_target and not hover_is_active then
-                -- 换入：AutoEquipItem 的融合插入分支与攻击链同一套优先级策略
-                -- （空槽直接放；箱满按 _ComputeContextElevation + PickRemovableContent 挑受害者）
-                local medals = ResolveConfigMedals(cfg)
-                InventoryUtil:SaveEquipContext(EQUIPSLOTS.MEDAL)
-                AutoEquipMedal(medals)
-                -- 记下箱内那枚，移开时摘除
-                local equipped = InventoryUtil:GetEquippedItem(EQUIPSLOTS.MEDAL)
-                for _, mp in ipairs(medals) do
-                    local found = FindItemInFusion(equipped, mp)
-                    if found then hover_worn_medal = found break end
-                end
-                hover_is_active = true
-            elseif not is_target and hover_is_active then
-                -- 换出：摘除悬停时戴上的那枚 + 恢复原装备上下文
-                local worn = hover_worn_medal
-                hover_worn_medal = nil
-                if worn then
-                    InventoryUtil:SendEquipAction(ACTIONS.TAKEOFFMEDAL, worn, "workshop-1909182187")
-                end
-                InventoryUtil:RestoreEquipContext(EQUIPSLOTS.MEDAL)
-                hover_is_active = false
-            end
-        end)
+            hover_is_active = true
+            SetHoverActionContext(medals, function() return hover_is_active end)
+        elseif not is_target and hover_is_active then
+            -- 换出：摘除悬停时佩戴的勋章 + 恢复原装备上下文
+            StopHoverTask()
+        end
+        return lmb, rmb
     end)
-    -- 7. 温度触发：AutoEquipMedal 内部已有已装备/融合箱检测
+    -- 7. 温度触发：事件对应勋章在状态持续期间受上下文保护，其他勋章不得顶掉
     PlayerUtil:On("startfreezing", function(data, player)
+        SetEventContext({M.down_filled_coat}, function() return PlayerUtil:IsFreezing() end)
         AutoEquipMedal({M.down_filled_coat})
     end)
     PlayerUtil:On("startoverheating", function(data, player)
+        if IsBlueCrystalHatEquipped() then return end  -- 蓝晶帽已提供同等降温
+        SetEventContext({M.blue_crystal}, function() return PlayerUtil:IsOverheating() end)
         AutoEquipMedal({M.blue_crystal})
     end)
     -- 8. 风暴/瘴气触发：进入时装备复眼勋章，离开时回退原勋章
@@ -2514,8 +2540,10 @@ local function Init(PlayerController, inst)
     PlayerUtil:On("startmiasma", EnterHazard)
     PlayerUtil:On("stopstorm", LeaveHazard)
     PlayerUtil:On("stopmiasma", LeaveHazard)
-    -- 9. 烧伤触发：受到火焰伤害时自动装备浴火勋章
+    -- 9. 烧伤触发：浴火在烧伤持续期间受上下文保护；后发的过热事件会用蓝晶覆盖该上下文
     PlayerUtil:On("startfiredamage", function(data, player)
+        if IsBlueCrystalHatEquipped() then return end  -- 蓝晶帽已免疫烧伤
+        SetEventContext({M.bathingfire}, function() return PlayerUtil:IsTakingFireDamage() end)
         AutoEquipMedal({M.bathingfire})
     end)
 end
