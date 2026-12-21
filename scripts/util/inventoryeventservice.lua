@@ -74,6 +74,12 @@ local RAW_EVENT_MAP = {
 --     subs = {                      -- 服务事件 → 订阅者列表
 --         [svc_event] = { fn, ... },
 --     },
+--     hook_handlers = {             -- 容器开合/背包刷新的内部监听（对称解除用）
+--         [raw_event] = fn,
+--     },
+--     container_entities = {        -- 该玩家注册过监听的容器实体（清理用）
+--         [entity] = true,
+--     },
 -- }
 local _players = {}
 
@@ -105,6 +111,10 @@ local function _removeContainerListener(entity, raw_event)
             entity:RemoveEventCallback(raw_event, rec[raw_event])
         end
         rec[raw_event] = nil
+        -- 空记录也删掉，避免关闭容器后 _container_listeners 长期持有已失效实体
+        if next(rec) == nil then
+            _container_listeners[entity] = nil
+        end
     end
 end
 
@@ -129,6 +139,13 @@ local function _ensureContainerListener(player, entity, raw_event, svc_event)
     if _container_listeners[entity] == nil then _container_listeners[entity] = {} end
     _container_listeners[entity][raw_event] = dispatcher
     entity:ListenForEvent(raw_event, dispatcher)
+
+    -- 记到玩家名下，_cleanupPlayer 时才能对称解除（客户端只有本地玩家，无跨玩家共用）
+    local p = _players[player]
+    if p then
+        p.container_entities = p.container_entities or {}
+        p.container_entities[entity] = true
+    end
 end
 
 -- 为玩家背包（overflow）与所有已打开容器注册 itemlose→ITEM_REMOVED / itemget→ITEM_ADDED。
@@ -157,22 +174,38 @@ local function _ensureContainerListenersForPlayer(player)
 end
 
 -- 覆盖背包延迟出现 + 容器动态开合：独立监听（不依赖订阅），确保候选及时刷新
+-- 这些匿名回调原先不在 raw_handlers 里，玩家清理时无法对称解除；改为存到玩家记录。
 local function _ensureContainerHooks(player)
-    player:ListenForEvent("refreshinventory", function()
+    local p = _players[player]
+    p.hook_handlers = {}
+
+    local on_refresh = function()
         _ensureContainerListenersForPlayer(player)
-    end)
-    player:ListenForEvent("onopencontainer", function(inst, data)
+    end
+    player:ListenForEvent("refreshinventory", on_refresh)
+    p.hook_handlers.refreshinventory = on_refresh
+
+    local on_open = function(inst, data)
         if data and data.container and data.container:IsValid() then
             _ensureContainerListener(player, data.container, "itemlose", InventoryEventService.EVENT.ITEM_REMOVED)
             _ensureContainerListener(player, data.container, "itemget", InventoryEventService.EVENT.ITEM_ADDED)
         end
-    end)
-    player:ListenForEvent("onclosecontainer", function(inst, data)
+    end
+    player:ListenForEvent("onopencontainer", on_open)
+    p.hook_handlers.onopencontainer = on_open
+
+    local on_close = function(inst, data)
         if data and data.container then
             _removeContainerListener(data.container, "itemlose")
             _removeContainerListener(data.container, "itemget")
+            -- 同步从玩家记录移除，避免已关闭容器被持有到玩家移除为止
+            if p.container_entities then
+                p.container_entities[data.container] = nil
+            end
         end
-    end)
+    end
+    player:ListenForEvent("onclosecontainer", on_close)
+    p.hook_handlers.onclosecontainer = on_close
 end
 
 -- 确保玩家状态已初始化（含 onremove 清理监听）
@@ -225,6 +258,22 @@ function _cleanupPlayer(player)
     -- 移除所有 raw 事件监听器
     for raw_event, handler in pairs(p.raw_handlers) do
         player:RemoveEventCallback(raw_event, handler)
+    end
+
+    -- 移除容器开合/背包刷新的内部监听（原先匿名，无法对称解除）
+    if p.hook_handlers then
+        for event, handler in pairs(p.hook_handlers) do
+            player:RemoveEventCallback(event, handler)
+        end
+    end
+
+    -- 解除该玩家名下所有容器实体的 itemlose/itemget 监听
+    if p.container_entities then
+        for entity in pairs(p.container_entities) do
+            _removeContainerListener(entity, "itemlose")
+            _removeContainerListener(entity, "itemget")
+        end
+        p.container_entities = nil
     end
 
     _players[player] = nil

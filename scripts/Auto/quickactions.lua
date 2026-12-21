@@ -369,6 +369,9 @@ end
 --       stringfn=动作名, group=显式勋章组(可选,优先于动作推导),
 --       origin=勋章须在本源融合箱内满足(可选), with_harvest=主勋章外再叠丰收增益(可选)
 --       origin_combo=本源组合勋章列表(可选,按重要性排序:主勋章在前+可选增益;统一走 EquipCombo)
+--       no_target=纯地面动作(可选):必须鼠标下无实体目标才命中,避免吞掉有目标的快速动作
+-- 注：手持物品时是否跳过换位链路走直接佩戴，不在 def 标记，由 automedal 的 AutoEquipItem
+--     统一按 GetActiveItem() 判定（cursor 被占时换位链路必失败，见 automedal 的 SWAP 闸门）。
 local MedalQuickActionDefs = {
     -- 吸收黑暗灵魂：两条并列，按"噬灵优先、空白回退"排序（表内靠前者优先命中）。
     -- 二者都不需要玩家具备任何能力标签（SOULMEDALLEVELUP 无 doer 条件；POWERABSORB 只要 player），
@@ -383,7 +386,6 @@ local MedalQuickActionDefs = {
         -- 揣着噬灵证书(意图升级)时，让升级优先于污染——否则只要有血糖就一直污染，
         -- 升级窗口只在"血糖耗尽/爆魂末段"出现，太短且"移开再移回"会因血糖仍在而回退成污染。
         conditionfn = function() return IsSoulBursting() or GetBloodSugar() == nil end,
-        stringfn = function() return "吸收 (噬灵升级)" end,
     },
     {
         config = "QUICK_ACTION_MEDAL_SOUL_ABSORB",
@@ -391,7 +393,6 @@ local MedalQuickActionDefs = {
         itemfn = GetBlankMedal,  -- 无噬灵 → 回退空白勋章，吸收得到噬灵勋章
         targetfn = function(target) return target and target.prefab == "rage_krampus_soul" end,
         conditionfn = function() return IsSoulBursting() or GetBloodSugar() == nil end,
-        stringfn = function() return "吸收 (空白勋章)" end,
     },
     {
         config = "QUICK_ACTION_MEDAL_POLLUTE",
@@ -404,35 +405,60 @@ local MedalQuickActionDefs = {
         -- 本源组合[主厨+巧手]：巧手在本源内 → has_handy_medal →
         -- medal_dolongestaction 用时减半（medal_sg.lua:235）；拿不到本源则由通用方法回退单戴主厨。
         origin_combo = { "headchef_certificate", "handy_certificate" },
-        stringfn = function() return "污染" end,
     },
     {
         config = "QUICK_ACTION_MEDAL_PLANT_MANDRAKE",
         action = "MAKEMANDRAKEPLANT",
         itemfn = GetMandrakeItem,
         targetfn = function(target) return target and target.prefab == "mound" and not target:HasTag("DIG_workable") end,
-        -- 前置与服务端 MAKEMANDRAKEPLANT.fn 一致：has_transplant_medal(由动作→勋章组推导强制) 且 (isfullmoon|inmoonlight|HasOriginMedal)
+        -- 前置与服务端 MAKEMANDRAKEPLANT.fn 一致：has_transplant_medal 且 (isfullmoon|inmoonlight|HasOriginMedal)
+        -- 该标签只有终档移植勋章给，故精确绑定终档，不用整组 plantMedal（低档虫木戴上也没用）
         -- 本源融合勋章(origin_certificate)佩戴时赋予 has_origin_medal 标签 → 无需月圆即可种植
+        group = { "transplant_certificate" },
         conditionfn = function()
             return WorldUtil:IsFullMoon() or (ThePlayer and ThePlayer:HasTag("inmoonlight"))
                 or (ThePlayer and ThePlayer:HasTag("has_origin_medal"))
         end,
-        stringfn = function(item) return "种植 (" .. (item and item.name or "曼德拉") .. ")" end,
     },
     {
         config = "QUICK_ACTION_MEDAL_BURY_GREENGEM",
         action = "GREENGEMPLANT",
         item = "greengem",
         targetfn = function(target) return target and target.prefab == "mound" and not target:HasTag("DIG_workable") end,
-        stringfn = function(item) return "埋入 (" .. (item and item.name or "绿宝石") .. ")" end,
     },
     {
         config = "QUICK_ACTION_MEDAL_TREE_LEVEL_UP",
         action = "MEDAL_FRUIT_TREE_LEVEL_UP",
         itemfn = GetMatchingScion,
+        -- 服务端要求 doer:HasTag("has_transplant_medal")，只有终档移植勋章给 → 精确绑定终档
+        group = { "transplant_certificate" },
         -- 收窄到嫁接树（砧木桩 / 可升级树），避免任意有效实体误命中
         targetfn = function(target) return target and (target.prefab == "medal_fruit_tree_stump" or target.TreeLevelUp ~= nil) end,
-        stringfn = function(item) return "升级 (" .. (item and item.name or "接穗") .. ")" end,
+    },
+    {
+        config = "QUICK_ACTION_MEDAL_PUT_IN_THE_SEEDS",
+        action = "PUT_IN_THE_SEEDS",
+        left_click = true,  -- 地面活木走左键，物品栏活木仍走格子使用通道
+        -- 服务端要求 doer 带 has_transplant_medal（只有 transplant_certificate 的 onequipfn 会加），
+        -- invobject 带 deployedfarmplant（生种子），目标是活木。
+        activefn = function(item) return ItemUtil:IsFarmSeed(item) end,
+        targetfn = function(target) return target ~= nil and target.prefab == "livinglog" end,
+        group = { "transplant_certificate" },
+    },
+    {
+        -- 手持作物种子 → 普通陆地无坑直接播种（DEPLOYMODE.PLANT，需 plantkin 能力）。
+        -- 装备走体系统一的 EquipMedalsForAct：没勋章时 TryMedalQuickAction 的 has_medal 闸门
+        -- 就不显示动作，点击时先戴植物勋章再执行官方 DEPLOY，无需额外"装备前置条件"。
+        config = "QUICK_ACTION_MEDAL_PLANT_SEED",
+        action = "DEPLOY",
+        activefn = function(active) return ItemUtil:IsFarmSeed(active) end,
+        group = "plantMedal",
+        -- 命中条件：手持作物种子(activefn) + 有植物勋章(group) + 鼠标下无实体目标(no_target)。
+        -- no_target 保证活木等有目标的右键落入塞种 def，不被地面栽种吞掉。
+        -- 悬停地面(无实体目标)时以鼠标 position 为落点注入右键 DEPLOY；能否种、地形是否可种
+        -- 全由服务端 CanDeploy 裁决，客户端不预判。坐标由种植网格 snap 吸附到格点。
+        no_target = true,
+        show_farm_grid = true,  -- 注入满足时由本模块置位种植网格标记，gridalign 读取显示
     },
     {
         config = "QUICK_ACTION_MEDAL_WORMWOOD_FLOWER",
@@ -441,7 +467,6 @@ local MedalQuickActionDefs = {
         targetfn = function(target) return target and target.prefab == "medal_buried_greengem" end,
         -- 源码 fn/testfn 仅判 TheWorld.state.isfullmoon（不含 inmoonlight，与曼德拉草/变蘑菇树不同）
         conditionfn = function() return WorldUtil:IsFullMoon() end,
-        stringfn = function(item) return "缠绕 (" .. (item and item.name or "旋花藤") .. ")" end,
     },
     {
         config = "QUICK_ACTION_MEDAL_MAKE_COOLDOWN",
@@ -465,7 +490,6 @@ local MedalQuickActionDefs = {
         -- 原列表漏了浴火，导致"只有浴火"时闸门判定无降温来源 → 对冷源不注入"冷却"动作。
         -- 闸门精确要求"拥有三者之一"，由 AutoEquipMedal 戴上来满足标签（标签是佩戴结果，非前置，故不放 conditionfn）。
         group = { "chef_certificate", "headchef_certificate", "bathingfire_certificate" },
-        stringfn = function(item) return "冷却 (" .. (item and item.name or "物品") .. ")" end,
     },
     {
         -- 书本阅读：切换智慧勋章(final)后阅读。只做物品栏分支（HUD 通道）。
@@ -480,7 +504,6 @@ local MedalQuickActionDefs = {
         group = { "wisdom_certificate" },
         invobject_target = true,  -- 目标可能是背包内书本 → 走 HUD 而非场景
         inspect_only = true,      -- 仅供物品栏检查接管通道，不参与地面/场景的快速动作注入
-        stringfn = function() return "阅读" end,
     },
     {
         -- 弹弓装备：自动戴上童心勋章组后装备弹弓。与书本阅读同模式：前置型，不接管点击。
@@ -491,7 +514,6 @@ local MedalQuickActionDefs = {
         group = "childMedal",
         invobject_target = true,
         inspect_only = true,
-        stringfn = function() return "装备" end,
     },
     {
         -- 月树采摘：本源内含植物勋章后采摘。原自动勋章 HandleMoonTreeHarvestTarget 已移除，统一由快速动作接管
@@ -503,10 +525,9 @@ local MedalQuickActionDefs = {
                 and target:HasTag("moon_tree") and target:HasTag("medal_harvestable")
                 and not target:HasOneOfTags("burnt", "stump")
         end,
-        group = "plantMedal",
+        group = { "transplant_certificate" },  -- 采摘要求 has_transplant_medal，只有终档给
         origin = true,  -- 植物须在(已佩戴或可用的)本源内满足；非本源融合箱内的植物无法跨融合装备，不显示采摘
         with_harvest = true,  -- 走 automedal 的本源[植物+丰收]组合（丰收可选，无则仅植物、不影响采摘）
-        stringfn = function() return "采摘" end,
     },
     {
         -- 吃调味料（本源主厨）：空手右键物品栏里的可食用调料 → 直接吃。
@@ -525,7 +546,6 @@ local MedalQuickActionDefs = {
         origin = true,  -- 必须本源内含主厨，仅散装主厨不成立（HasOriginMedal 不满足）
         invobject_target = true,  -- 目标在物品栏 → 走 HUD 通道
         inspect_only = true,      -- 仅供物品栏通道使用，不参与地面/场景的快速动作注入
-        stringfn = function(item) return "吃 (" .. (item and item.name or "调料") .. ")" end,
     },
     {
         -- 巨石枝采摘：本源内含植物勋章后采摘
@@ -535,10 +555,9 @@ local MedalQuickActionDefs = {
             return target and target:IsValid()
                 and target:HasTags("tree", "rock_tree")
         end,
-        group = "plantMedal",
+        group = { "transplant_certificate" },  -- 采摘要求 has_transplant_medal，只有终档给
         origin = true,  -- 植物须在(已佩戴或可用的)本源内满足；非本源融合箱内的植物无法跨融合装备，不显示采摘
         with_harvest = true,  -- 走 automedal 的本源[植物+丰收]组合（丰收可选，无则仅植物、不影响采摘）
-        stringfn = function() return "采摘" end,
     },
     {
         -- 研磨：手持可研磨食材 → 右键**物品栏**便携研磨器。
@@ -560,7 +579,6 @@ local MedalQuickActionDefs = {
         group = { "headchef_certificate" },
         invobject_target = true,  -- 目标在物品栏 → 走 HUD 通道
         inspect_only = true,      -- 仅供物品栏通道使用，不参与地面/场景的快速动作注入
-        stringfn = function(item) return "研磨 (" .. (item and item.name or "食材") .. ")" end,
     },
     {
         -- 调味：手持调料 → 右键**物品栏**里的未调味料理（CHEFFLAVOUR）。
@@ -579,25 +597,31 @@ local MedalQuickActionDefs = {
         group = { "headchef_certificate" },
         invobject_target = true,  -- 目标在物品栏 → 走 HUD 通道
         inspect_only = true,      -- 仅供物品栏通道使用，不参与地面/场景的快速动作注入
-        stringfn = function(item) return "调味 (" .. (item and item.name or "调料") .. ")" end,
     },
 }
 
 -- 单条定义试算：满足全部前置则返回"先装备勋章再执行"的动作，否则 nil
-local function TryMedalQuickAction(self, target, def, api, force_hud)
+-- position：无实体目标的动作（如种子播种）用它作落点并写入 action point
+local function TryMedalQuickAction(self, target, def, api, force_hud, position)
     if MOD_EQUIPMENT_CONTROL.CONFIG[def.config] == false then
         return nil
     end
     if def.conditionfn and not def.conditionfn() then
         return nil
     end
-    -- 目标前置：targetfn 是**可选**的——历史 def 都靠它判定目标，但"吃调料"这类只认物品本身的
-    -- def 用 itemfn（同样以 target 为入参取物）承担判定，此时不能再强制要求 targetfn，否则
-    --   "attempt to call field 'targetfn' (a nil value)"（悬停提示每次都会崩）。
-    if target == nil then
+    -- 目标前置：有 targetfn 的 def 必须有实体目标且满足 targetfn；
+    -- 无 targetfn 的 def（如种子播种）只需鼠标落点 position，不要求实体目标，
+    -- 命中条件交给 activefn（手持物）+ group（勋章）。能否种由服务端裁决，客户端不预判地形。
+    if def.targetfn ~= nil then
+        if target == nil or not def.targetfn(target) then
+            return nil
+        end
+    elseif position == nil then
         return nil
     end
-    if def.targetfn ~= nil and not def.targetfn(target) then
+    -- no_target=纯地面动作（快速栽种）：必须鼠标下无实体目标，避免吞掉"手持种子对活木"等
+    -- 有目标的快速动作（活木塞种）。有实体目标时不命中，交回给带 targetfn 的 def 处理。
+    if def.no_target and target ~= nil then
         return nil
     end
     -- 对应勋章组：显式 group 优先（组名字符串 或 精确 prefab 表），否则由动作→勋章组映射推导；无组信息则退化为不强制装备。
@@ -608,7 +632,7 @@ local function TryMedalQuickAction(self, target, def, api, force_hud)
         or api.GetMedalPrefabsForAction(def.action)
     -- 勋章闸门（三类互斥，注意不能写成 "def.origin and IsOriginSatisfied(..) or FindMedal(..)"，
     -- 该 and/or 写法在 origin=true 且 IsOriginSatisfied 为 false 时会兜底再调 FindMedal，而 FindMedal
-    -- 的融合箱分支不要求是 M.origin 本源箱，能命中"非本源融合箱内的勋章"（无法跨融合装备），
+    -- 的融合箱分支不要求是 origin_certificate 本源箱，能命中"非本源融合箱内的勋章"（无法跨融合装备），
     -- 从而绕过本源约束，对巨石枝/月树等本源类动作误注入"采摘"）：
     --  ① prefabs 为 nil：该动作本身不强制要求勋章（埋绿宝石 GREENGEMPLANT、旋花藤缠绕
     --     WORMWOODFLOWERPLANT：能力勋章的 fn 只校验手持物+目标形态），直接放行；
@@ -647,13 +671,17 @@ local function TryMedalQuickAction(self, target, def, api, force_hud)
     -- IsHeld() 恒为 false（replica 的 IsHeld 内部同样走该组件），会把背包书本误判成场景目标
     -- → MedalSceneUse 发 RPC.RightClick → 服务端算出 LOOKAT → 表现为"装备了智慧但仍检查"。
     local is_hud = force_hud
-        or (def.invobject_target and target.components.inventoryitem
+        or (def.invobject_target and target ~= nil and target.components.inventoryitem
             and target.components.inventoryitem:IsHeld())
     if ACTIONS[def.action] == nil then
         return nil
     end
     local act
-    if is_hud then
+    if def.targetfn == nil then
+        -- 无实体目标的动作（种子播种）：手持种子作 invobject，鼠标位置作 action point。
+        -- 落点由 actionutil 的 snap 通道（DoAction 第三道）吸附到种植网格格点。
+        act = BufferedAction(self.inst, nil, ACTIONS[def.action], item, position)
+    elseif is_hud then
         act = BufferedAction(self.inst, nil, ACTIONS[def.action], target)  -- target 作为 invobject
         act.target = nil
     else
@@ -668,7 +696,13 @@ local function TryMedalQuickAction(self, target, def, api, force_hud)
     -- 无需勋章(prefabs 为 nil，如埋绿宝石 GREENGEMPLANT / 旋花藤缠绕 WORMWOODFLOWERPLANT)的动作
     -- 直接走普通快速场景动作路径(SceneUse)，不绕 MedalSceneUse 的勋章联动分支；
     -- 需要勋章的仍走 MedalSceneUse（或 HUDUse 背包物品路径）。
-    act.modaction = is_hud and "HUDUse" or (prefabs == nil and "SceneUse" or "MedalSceneUse")
+    -- 无实体目标的地面栽种标记 MedalPlantSeed：点击前先装备，再放行原版右键执行 DEPLOY。
+    -- 不走 MedalSceneUse 的 ControllerUseItemOnSceneFromInvTile（不适用于无实体目标的 DEPLOY）。
+    if def.targetfn == nil then
+        act.modaction = "MedalPlantSeed"
+    else
+        act.modaction = is_hud and "HUDUse" or (prefabs == nil and "SceneUse" or "MedalSceneUse")
+    end
     return act
 end
 
@@ -688,14 +722,15 @@ local function GetMedalQuickActionByAction(self, target, action, force_hud, requ
 end
 
 -- 扫描全部勋章快速动作，返回首个满足前置的（库存有勋章 + 目标形态 + 附加条件）
+-- 跳过 left_click 的 def（如活木塞种），它们由左键分支处理。
 -- 跳过 inspect_only 的 def（如书本阅读）：那些仅在物品栏检查接管通道生效，
 -- 不应被注入为地面/场景目标的右键快速动作——原版地面书右键为空，保持与原版一致。
-local function GetMedalQuickAction(self, target)
+local function GetMedalQuickAction(self, target, position)
     local api = GetAutoMedalAPI()
     if not api then return nil end
     for _, def in ipairs(MedalQuickActionDefs) do
-        if not def.inspect_only then
-            local act = TryMedalQuickAction(self, target, def, api)
+        if not def.inspect_only and not def.left_click then
+            local act = TryMedalQuickAction(self, target, def, api, false, position)
             if act then return act end
         end
     end
@@ -876,9 +911,9 @@ local function QuickActionFactory(self, target, quickAction)
     return buffAction
 end
 
-local function GetQuickAction(self, target)
+local function GetQuickAction(self, target, position)
     -- 勋章联动快速动作优先：扫描勋章 + 前置条件，满足即显示，按下先装备对应勋章
-    local medalAct = GetMedalQuickAction(self, target)
+    local medalAct = GetMedalQuickAction(self, target, position)
     if medalAct then
         return medalAct
     end
@@ -897,10 +932,6 @@ end
 
 local function GetRMBOverride(self, position, target)
     if InventoryUtil:IsHeavyLifting() then
-        return nil
-    end
-
-    if InventoryUtil:GetActiveItem() then
         return nil
     end
 
@@ -924,7 +955,9 @@ local function GetRMBOverride(self, position, target)
         end
 
         if cansee then
-            local rmb_override = GetQuickAction(self, target)
+            -- 统一扫描勋章快速动作：手持种子时，地面栽种 def 靠自身 activefn + group 闸门命中；
+            -- 其它有实体目标的 def 因 target==nil 被 TryMedalQuickAction 挡掉，不会误命中。
+            local rmb_override = GetQuickAction(self, target, position)
             if rmb_override then
                 return rmb_override
             end
@@ -1072,6 +1105,7 @@ local function EquipMedalsForAct(api, act)
         end
         return
     end
+    -- 手持物品时走直接佩戴还是精确换位，由 automedal 的 AutoEquipItem 统一判定，此处不传强制标志。
     api.AutoEquipMedal(act.medal_prefabs)
 end
 
@@ -1212,11 +1246,12 @@ local function MakeMedalItemHandler(action, itemfn, prefabs, kinds)
             if idx > 1 then
                 table.insert(actions, 1, table.remove(actions, idx))
             end
-        else
-            table.insert(actions, 1, BufferedAction(owner, nil, ACTIONS[action], item))
+            -- 原生已有该动作：只提升到 [1] 对齐提示/点击，不覆盖原生动作名。
+            -- 书本"阅读"、弹弓"装备"、吃调料等都是原生右键动作；def.stringfn 只在
+            -- 官方暂未给出该动作、由我们补建 BufferedAction 时才用于显示。
+            return actions
         end
-        -- 动作名统一取 def.stringfn：不覆盖的话提示仍是官方默认文本，def 的 stringfn 形同虚设
-        --   （书本"阅读"、弹弓"装备"…）。铃铛那种仅切勋章的模式没有 medalAct.GetActionString，跳过。
+        table.insert(actions, 1, BufferedAction(owner, nil, ACTIONS[action], item))
         if medalAct.GetActionString ~= nil then
             actions[1].GetActionString = medalAct.GetActionString
         end
@@ -1259,11 +1294,13 @@ local function MakeMedalActiveItemHandler(action)
 
     local function ActiveItemActionsModifier(actions, target, useitem, right, owner)
         if not right or owner == nil or useitem == nil or target == nil then return nil end
-        -- 轻量前置：本表每帧都可能被算，先挡掉非格子物品（格子里的物品必有 inventoryitem replica）
+        -- GetUseItemActions 也用于世界目标，inventoryitem replica 仅作轻量筛选。
         if target.replica == nil or target.replica.inventoryitem == nil then return nil end
 
         local defAct = GetDefAct(target, owner)
         if defAct == nil or defAct.action == nil then return nil end
+        -- 必须确实在主物品栏、背包或已打开容器的格子里，避免向地面活木注入右键塞入。
+        if InventoryUtil:FindItemContainer(target) == nil then return nil end
 
         for i, a in ipairs(actions) do
             if a.action == defAct.action then
@@ -1300,6 +1337,8 @@ local PrepareBlankOrFusion = MakeMedalItemHandler(
 local PrepareGrinding, GrindingActionsModifier = MakeMedalActiveItemHandler("MEDAL_GRINDING")
 -- 调味：手持调料 → 物品栏未调味料理（同上，同一套通用处理器）
 local PrepareChefFlavour, ChefFlavourActionsModifier = MakeMedalActiveItemHandler("CHEFFLAVOUR")
+-- 活木塞种：手持种子 → 物品栏活木（同上，补上此前缺失的 C2 通道）
+local PreparePutInTheSeeds, PutInTheSeedsActionsModifier = MakeMedalActiveItemHandler("PUT_IN_THE_SEEDS")
 
 -- 吞噬系法杖（medal_eatfood）：物品栏右键/检查 → 与 MEDALSTAFFDEVOUR/CASTSPELL 规则同一套逻辑。
 -- 各行其道：戴着本源箱走本源联动（植物+丰收换入箱内）；否则没有联动效果，
@@ -1341,6 +1380,15 @@ local function Init()
     -- 书本接管只保留"物品栏"分支：由 automedal 的 OnControl 转发到 ModActions.TryHUDItemBook
     -- （物品栏右键走不到本处理器——actionutil 对 HUD 悬停按官方 OnRightClick 语义提前返回）。
 
+    -- 左键塞种保存 picker 生成的完整动作，装备后用同一动作执行，避免重取时丢失手持物。
+    ActionUtil:RegisterLeftClickHandler(PlayerController.inst, 0, function(self, act, down)
+        if down and act ~= nil and act.modaction == "MedalSceneUse"
+            and ActionUtil:GetActionId(act) == "PUT_IN_THE_SEEDS" then
+            ModActions.MedalSceneUse(self, act)
+            return "stop"
+        end
+    end)
+
     ActionUtil:RegisterRightClickHandler(PlayerController.inst, 0, function(self, act, down)
         if down and act then
             -- 黑暗灵魂：单击启动自动污染，末段(爆魂)自动切吸收。
@@ -1359,6 +1407,13 @@ local function Init()
                 end
             end
             -- （书本的地面右键已不接管，与原版一致；书本只做物品栏分支，见下方 HUD 通道注册）
+            -- 地面种子播种：先发起勋章装备，再放行原版 OnRightClick 发送 DEPLOY。
+            -- 与 PrepareBookRead 一样只做动作前置；在同一点击里保持装备请求先于使用动作。
+            if act.modaction == "MedalPlantSeed" then
+                local api = GetAutoMedalAPI()
+                EquipMedalsForAct(api, act)
+                return
+            end
             local modAction = ModActions[act.modaction]
             if modAction then
                 modAction(self, act)
@@ -1369,14 +1424,43 @@ local function Init()
     end)
 
     --
-    -- PlayerActionPicker Overrides：空 RMB 注入快速动作
+    -- PlayerActionPicker Overrides：左键塞种，其余快速动作在空 RMB 时注入
     -- 统一使用 actionutil.RegisterMouseActionModifier（与 autotool 机制一致），避免重复造轮子
     --
 
     local function QuickActionModifier(self, position, target, lmb, rmb)
+        -- 种植网格联动标记每帧先清，下面命中地面栽种覆盖时再置位，避免松手/换物后残留。
+        -- gridalign 的 GetPlantGridPoint 会按 active GUID 二次校验。
+        local mec = rawget(_G, "MOD_EQUIPMENT_CONTROL")
+        if mec ~= nil then mec._ec_plant_grid_point = nil end
+        -- 塞种明确注入左键，不受原生右键是否已有动作的限制。
+        if target ~= nil and target.prefab == "livinglog"
+            and not InventoryUtil:IsHeavyLifting() and CanEntitySeeTarget(self.inst, target) then
+            local seedact = GetMedalQuickActionByAction(self, target, "PUT_IN_THE_SEEDS", false, true)
+            if seedact ~= nil then
+                -- 移除同名右键提示，其它右键动作照常保留。
+                if ActionUtil:GetActionId(rmb) == "PUT_IN_THE_SEEDS" then rmb = nil end
+                return seedact, rmb
+            end
+        end
         if ActionUtil:IsEmptyClickAction(rmb) then
             local rmb_override = GetRMBOverride(self, position, target)
             if rmb_override then
+                local id = ActionUtil:GetActionId(rmb_override)
+                local lmb_id = ActionUtil:GetActionId(lmb)
+                local rmb_id = ActionUtil:GetActionId(rmb)
+                -- 其它快速动作沿用右键去重，塞种已由上面的左键分支处理。
+                if id ~= nil and (lmb_id == id or rmb_id == id) then
+                    return lmb, rmb
+                end
+                -- 地面栽种：注入满足即置位种植网格标记，供 gridalign 显示落点网格。
+                if rmb_override.modaction == "MedalPlantSeed" and position ~= nil and mec ~= nil then
+                    local active = InventoryUtil:GetActiveItem()
+                    mec._ec_plant_grid_point = {
+                        x = position.x, z = position.z,
+                        guid = active ~= nil and active.GUID or nil,
+                    }
+                end
                 return lmb, rmb_override
             end
         end
@@ -1389,34 +1473,28 @@ local function Init()
     -- 书本只注册**前置型**处理器：戴上智慧勋章后返回 false，点击交回官方链路执行，
     -- 不在此处接管（接管会短路官方链路，且悬停提示要靠单独改表才能对齐）。
     ActionUtil:RegisterInventoryItemHandler(ThePlayer, 0, PrepareBookRead)
-
     -- 把书本的 READ 提到官方动作表首位（见 BookReadActionsModifier）：
-    -- 悬停提示与点击都取这张表的 [1]，故一处修改同时对齐两者。
-    -- 未注册时 GetInventoryActions 完全走原生，无开销。
     ActionUtil:RegisterInventoryActionsModifier(ThePlayer, 0, BookReadActionsModifier)
-
     -- 弹弓装备：与书本同模式，前置型处理器 + 动作表修饰器
     ActionUtil:RegisterInventoryItemHandler(ThePlayer, 0, PrepareSlingshotEquip)
     ActionUtil:RegisterInventoryActionsModifier(ThePlayer, 0, SlingshotEquipActionsModifier)
     -- 吃调味料（空手右键物品栏调料）
     ActionUtil:RegisterInventoryItemHandler(ThePlayer, 0, PrepareEatSpices)
     ActionUtil:RegisterInventoryActionsModifier(ThePlayer, 0, EatSpicesActionsModifier)
-
     -- 铃铛：只切勋章，不修改动作表
     ActionUtil:RegisterInventoryItemHandler(ThePlayer, 0, PrepareBellRing)
-
     -- 空白/融合勋章 → 传承勋章；吞噬系法杖 → 本源[植物+丰收]
     ActionUtil:RegisterInventoryItemHandler(ThePlayer, 0, PrepareBlankOrFusion)
     ActionUtil:RegisterInventoryItemHandler(ThePlayer, 0, PrepareDevourStaff)
-
     -- 研磨：手持可研磨食材 → 右键物品栏便携研磨器。
-    -- 与空手时"便携厨具=部署"分属两张官方动作表（GetUseItemActions / GetInventoryActions），
-    -- 官方按鼠标有无物品二选一，故两条链路互不干扰、无需互相让位。
     ActionUtil:RegisterInventoryItemHandler(ThePlayer, 0, PrepareGrinding)
     ActionUtil:RegisterUseItemActionsModifier(ThePlayer, 0, GrindingActionsModifier)
     -- 调味：手持调料 → 右键物品栏未调味料理（同路径）
     ActionUtil:RegisterInventoryItemHandler(ThePlayer, 0, PrepareChefFlavour)
     ActionUtil:RegisterUseItemActionsModifier(ThePlayer, 0, ChefFlavourActionsModifier)
+    -- 活木塞种：手持种子 → 右键物品栏活木（同路径）
+    ActionUtil:RegisterInventoryItemHandler(ThePlayer, 0, PreparePutInTheSeeds)
+    ActionUtil:RegisterUseItemActionsModifier(ThePlayer, 0, PutInTheSeedsActionsModifier)
 end
 
 return Init

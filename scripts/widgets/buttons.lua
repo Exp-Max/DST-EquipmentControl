@@ -70,8 +70,10 @@ local Buttons = Class(Widget, function(self, owner, inventorybar)
 
     local E = InventoryEventService.EVENT
     local refresh = function() DebouncedRefresh(self) end
+    -- 保存退订句柄：HUD 重建时旧按钮实例必须解除订阅，否则旧实例仍被服务持有
+    self._service_unsubs = {}
     for _, evt in ipairs({ E.ITEM_ADDED, E.ITEM_REMOVED, E.ACTIVE_CHANGED, E.INVENTORY_REFRESH, E.CONTAINER_OPENED }) do
-        InventoryEventService:On(evt, refresh, self.owner)
+        table.insert(self._service_unsubs, InventoryEventService:On(evt, refresh, self.owner))
     end
 
     self.inst:ListenForEvent("playeractivated", function()
@@ -155,6 +157,21 @@ function Buttons:UpdatePositions()
     for i = slotIdx, #self.buttons do
         self.buttons[i]:Hide()
     end
+end
+
+-- HUD 重建时随控件销毁退订：避免旧按钮实例残留在服务订阅表里
+function Buttons:Kill()
+    if self._service_unsubs then
+        for _, unsub in ipairs(self._service_unsubs) do
+            unsub()
+        end
+        self._service_unsubs = nil
+    end
+    if self._refreshtask then
+        self._refreshtask:Cancel()
+        self._refreshtask = nil
+    end
+    Buttons._base.Kill(self)
 end
 
 return Buttons

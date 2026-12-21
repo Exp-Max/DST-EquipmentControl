@@ -53,6 +53,7 @@ GLOBAL.STRINGS.EQUIPMENT_CONTROL =
         QUICK_ACTION_MEDAL_PLANT_MANDRAKE  = "Plant Mandrake",
         QUICK_ACTION_MEDAL_BURY_GREENGEM   = "Bury Green Gem",
         QUICK_ACTION_MEDAL_TREE_LEVEL_UP   = "Graft Tree Level Up",
+        QUICK_ACTION_MEDAL_PUT_IN_THE_SEEDS = "Put Seed in Living Log",
         QUICK_ACTION_MEDAL_WORMWOOD_FLOWER = "Wormwood Flower",
         QUICK_ACTION_MEDAL_MAKE_COOLDOWN   = "Force Cooldown",
         QUICK_ACTION_MEDAL_GRINDING        = "Grinding",

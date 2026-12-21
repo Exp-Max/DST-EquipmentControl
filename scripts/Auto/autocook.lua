@@ -225,6 +225,7 @@ local function AddLiveSources(census, cooker_inst)
                     slot      = slot,
                     container = container_inst,
                     live      = true,
+                    item      = item,
                 })
             end
         end
@@ -422,6 +423,7 @@ local pending_combos = nil      -- 所有组合的搬运动作列表 {{entries},
 -- 快速重复（合并自 Exp_Max 的「自动做饭」）：记住上次点火时锅里的食材，
 -- 锅空且按住 Ctrl 时自动补齐同一组合再点火。
 local last_cook_combo = nil     -- 上次点火的食材 prefab 数组
+local last_spice_combo = nil    -- 上次调味（料理 + 调味粉）的 prefab 数组
 local fast_repeat_task = nil    -- 0.1s 延时任务，防 validfn 每帧重复调度
 
 -- 勋章模组烹饪勋章的「已记录料理」：服务端 foodlist 同步到玩家实体
@@ -710,8 +712,8 @@ local function ReadPotCombo(inst)
     return #combo > 0 and combo or nil
 end
 
-local function CanFastRepeat(inst)
-    if last_cook_combo == nil or #last_cook_combo == 0 then
+local function CanFastRepeat(inst, combo)
+    if combo == nil or #combo == 0 then
         return false
     end
     local rep = inst ~= nil and inst.replica ~= nil and inst.replica.container or nil
@@ -755,13 +757,13 @@ local function FireCook(inst, combo)
         ACTIONS.COOK.code, inst, ACTIONS.COOK.mod_name)
 end
 
-local function ScheduleFastRepeat(inst, btn)
+local function ScheduleFastRepeat(inst, btn, combo)
     if fast_repeat_task ~= nil or ThePlayer == nil then
         return
     end
     fast_repeat_task = ThePlayer:DoTaskInTime(0.1, function()
         fast_repeat_task = nil
-        if inst ~= nil and inst:IsValid() and CanFastRepeat(inst) then
+        if inst ~= nil and inst:IsValid() and CanFastRepeat(inst, combo) then
             btn.fn(inst, ThePlayer)
         end
     end)
@@ -791,8 +793,8 @@ local function SetupCookButtonHook(container_widget)
     -- 包装 validfn：按住 Ctrl 的快速重复优先，否则有暂存组合时让按钮可点击
     local orig_validfn = btn.validfn
     btn.validfn = function(inst)
-        if CanFastRepeat(inst) then
-            ScheduleFastRepeat(inst, btn)
+        if CanFastRepeat(inst, last_cook_combo) then
+            ScheduleFastRepeat(inst, btn, last_cook_combo)
             return true
         end
         if pending_combo ~= nil and #pending_combo > 0 then
@@ -809,7 +811,7 @@ local function SetupCookButtonHook(container_widget)
     -- 就是「当前面板选中食谱」而不是上一道；锅里已有食材时也必须按锅内实际食材记录。
     local orig_fn = btn.fn
     btn.fn = function(inst, doer)
-        if CanFastRepeat(inst) then
+        if CanFastRepeat(inst, last_cook_combo) then
             local entries = BuildComboEntries(last_cook_combo, BuildCensus(inst))
             if entries ~= nil and #entries > 0 then
                 FireCook(inst, entries)
@@ -874,6 +876,7 @@ local function OpenAutocookPanel(cooker_inst, container_widget)
     end
 
     active_cooker = cooker_inst
+    panel.spice_mode = false
     active_recipes = GetRecipesForCooker(cooker_inst)
 
     panel.on_fill = function(panel_widget, recipe)
@@ -928,6 +931,7 @@ local function OpenAutocookPanel(cooker_inst, container_widget)
         end
 
         local shown, entries_list = {}, {}
+        local ingredient_icons = {}
         for _, combo_prefabs in ipairs(all_combos) do
             local entries = BuildComboEntries(combo_prefabs, active_census)
             -- craftable 档只保留真能投料的组合；nearby 档保留全部组合供右键取物，
@@ -935,6 +939,25 @@ local function OpenAutocookPanel(cooker_inst, container_widget)
             if entries ~= nil or tier ~= "craftable" then
                 table.insert(shown, combo_prefabs)
                 table.insert(entries_list, entries or false)
+                for _, prefab in ipairs(combo_prefabs) do
+                    if ingredient_icons[prefab] == nil then
+                        local src = active_census.sources[prefab] ~= nil
+                            and active_census.sources[prefab][1] or nil
+                        local item = src ~= nil and src.item or nil
+                        local atlas = InventoryUtil:GetAtlas(item)
+                        local image = InventoryUtil:GetImage(item)
+                        -- 附近关闭容器等估算来源没有实体 item：按 prefab 名查官方图集补全预览贴图。
+                        -- 只影响显示用的 ingredient_icons，不改 entries_list/pending_combo 的可填充判定。
+                        if atlas == nil or image == nil then
+                            local tex = prefab .. ".tex"
+                            local found = GetInventoryItemAtlas(tex, true) or GetInventoryItemAtlas(tex)
+                            if found ~= nil and TheSim:AtlasContains(found, tex) then
+                                atlas, image = found, tex
+                            end
+                        end
+                        ingredient_icons[prefab] = { atlas = atlas, image = image }
+                    end
+                end
             end
         end
 
@@ -952,7 +975,7 @@ local function OpenAutocookPanel(cooker_inst, container_widget)
             pending_combos = nil
             pending_combo = nil
         end
-        panel_widget:SetPreviewCombos(shown, tier == "craftable")
+        panel_widget:SetPreviewCombos(shown, tier == "craftable", ingredient_icons)
 
         if pending_combo ~= nil and container_widget ~= nil and container_widget.button ~= nil then
             container_widget.button:Enable()
@@ -964,12 +987,29 @@ local function OpenAutocookPanel(cooker_inst, container_widget)
         pending_combo = (type(entries) == "table") and entries or nil
     end
 
+    -- 详情区制作配方左键直接烹饪：用同一份 pending_combos，跳过预览确认步骤
+    panel.on_cook_combo = function(panel_widget, index)
+        local entries = pending_combos ~= nil and pending_combos[index] or nil
+        if type(entries) ~= "table" or #entries == 0 then
+            return
+        end
+        pending_combo = entries
+        last_cook_combo = ComboPrefabs(entries) or last_cook_combo
+        FireCook(active_cooker, entries)
+    end
+
     panel.on_update = PumpPlanner
     panel.on_retrieve = function(panel_widget, prefab)
         local CM = MOD_EQUIPMENT_CONTROL.CM
-        if CM ~= nil and CM.FindAndRetrieve ~= nil then
-            CM.FindAndRetrieve(prefab, 1)
+        if CM == nil or CM.FindAndRetrieve == nil then return end
+        -- 优先投进当前打开的锅：锅有效且有空槽时把取物目标指向锅，
+        -- 锅满/不可用（如调味面板 active_cooker=nil）则回退为取到身上。
+        local target = nil
+        if active_cooker ~= nil and active_cooker:IsValid()
+            and (InventoryUtil:GetFreeSlotCount(active_cooker) or 0) > 0 then
+            target = active_cooker
         end
+        CM.FindAndRetrieve(prefab, 1, nil, target)
     end
 
     if container_widget ~= nil then
@@ -990,7 +1030,213 @@ local function OpenAutocookPanel(cooker_inst, container_widget)
 end
 
 -- ===========================================================================
--- 5. 入口 Hook
+-- 5. 便携香料站调味面板数据层
+-- ===========================================================================
+
+local active_spicer = nil
+
+-- 只列身上实际有的调味粉：ItemUtil:IsSpice 给出"哪些 prefab 算调味粉（含 mod）"，
+-- 再从同一次库存扫描里取交集。没有的列出来也没法投料。
+local function BuildSpiceList(sources)
+    local list = {}
+    for prefab, entries in pairs(sources) do
+        if ItemUtil:IsSpice(prefab) then
+            local count = 0
+            for _, entry in ipairs(entries) do
+                count = count + (entry.count or 1)
+            end
+            -- 复用身上实体已解析的 atlas/image：mod 专属图集、override、皮肤都覆盖到，
+            -- InventoryUtil 的取值接口兼容实体与 replica，不再靠 prefab 名查图集。
+            local item = entries[1].item
+            table.insert(list, {
+                prefab = prefab,
+                name   = STRINGS.NAMES[string.upper(prefab)] or prefab,
+                count  = count,
+                atlas  = InventoryUtil:GetAtlas(item),
+                image  = InventoryUtil:GetImage(item),
+            })
+        end
+    end
+    table.sort(list, function(a, b)
+        return a.name < b.name
+    end)
+    return list
+end
+
+-- 库存扫描不能用 BuildCensus：它经 IsCookingIngredient 过滤，现成料理会被全部挡掉。
+-- 这里只取实时槽位（主栏/背包/已打开容器），不做任何 prefab 过滤。
+local function ScanSpiceSources(skipping_inst)
+    local sources = {}
+    local function AddSlots(rep, container_inst)
+        if rep == nil or rep.GetItems == nil then
+            return
+        end
+        local items = rep:GetItems()
+        if items == nil then
+            return
+        end
+        for slot, item in pairs(items) do
+            if type(slot) == "number" and item ~= nil and item ~= skipping_inst
+                and item.prefab ~= nil then
+                local count = 1
+                if item.replica ~= nil and item.replica.stackable ~= nil then
+                    count = item.replica.stackable:StackSize() or 1
+                end
+                sources[item.prefab] = sources[item.prefab] or {}
+                table.insert(sources[item.prefab], {
+                    slot      = slot,
+                    container = container_inst,
+                    count     = count,
+                    live      = true,
+                    item      = item,
+                })
+            end
+        end
+    end
+
+    local inv = InventoryUtil:GetInventory()
+    if inv ~= nil then
+        AddSlots(inv, nil)
+    end
+    local overflow = InventoryUtil:GetOverflowContainer()
+    if overflow ~= nil and overflow.inst ~= skipping_inst then
+        AddSlots(overflow, overflow.inst)
+    end
+    for _, rep in ipairs(InventoryUtil:GetOpenContainers()) do
+        local inst = rep ~= nil and rep.inst or nil
+        if inst ~= nil and inst ~= skipping_inst then
+            AddSlots(rep, inst)
+        end
+    end
+    return sources
+end
+
+local function BuildSpiceFoodList(sources)
+    CollectAllRecipes()
+    local list = {}
+    for prefab, entries in pairs(sources) do
+        -- 料理与调味粉是 1+1，所有料理都能配所有调味粉；调味粉本身和
+        -- 已调味的成品不能再调味，所以两者都排除。
+        if RecipeDB.BY_PREFAB[prefab] ~= nil
+            and not ItemUtil:IsSpice(prefab)
+            and not ItemUtil:IsSpicedFood(prefab) then
+            local data = RecipeDB.BY_PREFAB[prefab]
+            local count = 0
+            for _, src in ipairs(entries) do
+                count = count + (src.count or 1)
+            end
+            local item = entries[1].item
+            table.insert(list, {
+                prefab     = prefab,
+                name       = STRINGS.NAMES[string.upper(prefab)] or prefab,
+                health     = data.health or 0,
+                hunger     = data.hunger or 0,
+                sanity     = data.sanity or 0,
+                recipe_def = data.recipe_def,
+                count      = count,
+                atlas      = InventoryUtil:GetAtlas(item),
+                image      = InventoryUtil:GetImage(item),
+            })
+        end
+    end
+    table.sort(list, function(a, b)
+        return a.name < b.name
+    end)
+    return list
+end
+
+-- 调味站 Season 按钮也挂快速重复：与锅共用同一套投料 RPC（FireCook），
+-- 但库存定位用 ScanSpiceSources——现成料理会被 BuildCensus 的 IsCookingIngredient 挡掉。
+local function SetupSpiceButtonHook(container_widget)
+    local rep = container_widget.container ~= nil
+        and container_widget.container.replica ~= nil
+        and container_widget.container.replica.container
+    if rep == nil then
+        return
+    end
+
+    local widget_data = rep:GetWidget()
+    if widget_data == nil or widget_data.buttoninfo == nil then
+        return
+    end
+
+    local btn = widget_data.buttoninfo
+    if btn._ec_spice_hooked then
+        return
+    end
+    btn._ec_spice_hooked = true
+
+    -- 按住 Ctrl 的快速重复优先
+    local orig_validfn = btn.validfn
+    btn.validfn = function(inst)
+        if CanFastRepeat(inst, last_spice_combo) then
+            ScheduleFastRepeat(inst, btn, last_spice_combo)
+            return true
+        end
+        if orig_validfn ~= nil then
+            return orig_validfn(inst)
+        end
+        return false
+    end
+
+    local orig_fn = btn.fn
+    btn.fn = function(inst, doer)
+        if CanFastRepeat(inst, last_spice_combo) then
+            local entries = BuildComboEntries(last_spice_combo, { sources = ScanSpiceSources(inst) })
+            if entries ~= nil and #entries > 0 then
+                FireCook(inst, entries)
+            end
+            return
+        end
+
+        -- 原生点 Season：记住罐里已填的料理 + 调味粉，供下一次快速重复
+        local pot_combo = ReadPotCombo(inst)
+        if pot_combo ~= nil then
+            last_spice_combo = pot_combo
+        end
+        if orig_fn ~= nil then
+            orig_fn(inst, doer)
+        end
+    end
+end
+
+-- 打开香料站：同一个面板切到调味模式，界面完全共用
+local function OpenSpicePanel(spicer_inst, container_widget)
+    local panel = EnsurePanel(container_widget)
+    if panel == nil then
+        return
+    end
+
+    active_spicer = spicer_inst
+    active_cooker = nil
+    panel.spice_mode = true
+
+    local sources = ScanSpiceSources(spicer_inst)
+    panel:SetSpiceList(BuildSpiceList(sources))
+    panel:SetRecipeList(BuildSpiceFoodList(sources))
+    panel:ApplyFilters()
+
+    -- 1+1：现查库存拿槽位，复用 BuildComboEntries + FireCook 投料点火
+    panel.on_spice = function(_, food_prefab, spice_prefab)
+        local sources = ScanSpiceSources(active_spicer)
+        local combo = BuildComboEntries({ food_prefab, spice_prefab }, { sources = sources })
+        if combo ~= nil then
+            last_spice_combo = ComboPrefabs(combo) or last_spice_combo
+            FireCook(active_spicer, combo)
+        end
+    end
+
+    if container_widget ~= nil then
+        local cx, cy = container_widget:GetPosition():Get()
+        panel:SetPosition(cx - 250, cy)
+    end
+    panel:Show()
+
+    SetupSpiceButtonHook(container_widget)
+end
+
+-- ===========================================================================
+-- 6. 入口 Hook
 -- ===========================================================================
 
 AddClassPostConstruct("widgets/containerwidget", function(container_widget)
@@ -1002,6 +1248,8 @@ AddClassPostConstruct("widgets/containerwidget", function(container_widget)
 
         if IsCooker(container_inst) then
             OpenAutocookPanel(container_inst, self)
+        elseif container_inst ~= nil and container_inst:HasTag("spicer") then
+            OpenSpicePanel(container_inst, self)
         end
     end
 
@@ -1027,6 +1275,17 @@ AddClassPostConstruct("widgets/containerwidget", function(container_widget)
                 active_panel:StopUpdating()
                 active_panel:SetPreviewCombos(nil)
                 active_panel:SetPotCandidates(nil)
+                active_panel:Hide()
+            end
+        elseif closing_container ~= nil and closing_container == active_spicer then
+            active_spicer = nil
+            if fast_repeat_task ~= nil then
+                fast_repeat_task:Cancel()
+                fast_repeat_task = nil
+            end
+            if active_panel ~= nil and active_panel.inst:IsValid() then
+                active_panel.spice_mode = false
+                active_panel:SetSpiceList(nil)
                 active_panel:Hide()
             end
         end

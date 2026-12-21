@@ -32,6 +32,7 @@ local InsightUtil   = require "util/insightutil"
 local FileSystem    = require "util/filesystem"
 local Say           = require "util/say"
 local CameraUtil    = require "util/camerautil"
+local ActionUtil    = require "util/actionutil"
 local Containers    = require "containers"
 
 local CONFIG = MOD_EQUIPMENT_CONTROL.CONFIG
@@ -357,7 +358,6 @@ local function CycleChestMemoryDisplay()
     local mode = CM_CYCLES[index % #CM_CYCLES + 1]
 
     CONFIG.CHEST_MEMORY_DISPLAY_TYPE = mode
-    MOD_EQUIPMENT_CONTROL.ConfigSave()
     CM:SetAndPushDisplayType(mode)
     -- 走动后靠近的箱子可能还没登记 widget，切到非隐藏模式时补扫一次（原模组 :328）
     if mode ~= "hidden" then
@@ -604,11 +604,15 @@ local function CM_CheckShowmeAndInsight(inst, prefab)
 end
 
 -- 右键材料/配方 → 从附近容器自动取出物品
-local function CM_FindAndRetrieve(prefab, num, deepth)
+-- target：可选目标容器。默认 nil=取到玩家物品栏；传入锅具则把食材直接投进锅
+local function CM_FindAndRetrieve(prefab, num, deepth, target)
     deepth = deepth or 0
     if deepth > 7 or not prefab then return end
 
     local box = FindEntity(ThePlayer, 30, function(inst)
+        -- 投锅时排除目标锅本身：锅里已有该食材时它也会满足「打开的容器 + 含该物品」，
+        -- 被选成来源后会执行「从锅取→投回锅」等于没取。只认锅的空位，从锅以外取。
+        if target ~= nil and inst == target then return false end
         if not InventoryUtil:IsContainer(inst) then return false end
         if inst.replica.inventoryitem and inst.replica.inventoryitem:IsGrandOwner(ThePlayer) then
             return false
@@ -640,19 +644,18 @@ local function CM_FindAndRetrieve(prefab, num, deepth)
                 local nowsize = InventoryUtil:GetStackSize(item) or 1
                 local diff = nowsize - num
                 if diff > 0 then
-                    -- 直接取 num 个到物品栏：游戏本体 MoveItemFromCountOfSlot 内部走 ReceiveItem，
-                    -- 自动合并到同物非满堆 / 放入空槽（就是本体已有的逻辑），无需先取到鼠标再手动遍历找槽位。
-                    SendRPCToServer(RPC.MoveItemFromCountOfSlot, k, box, nil, num)
+                    -- 第三参数是目标容器：nil=取到物品栏，target（锅）=直接投进锅
+                    SendRPCToServer(RPC.MoveItemFromCountOfSlot, k, box, target, num)
                 else
-                    SendRPCToServer(RPC.MoveItemFromAllOfSlot, k, box, nil)
+                    SendRPCToServer(RPC.MoveItemFromAllOfSlot, k, box, target)
                     if diff ~= 0 then
                         ThePlayer:DoTaskInTime(0.1, function()
-                            CM_FindAndRetrieve(prefab, -diff, deepth + 1)
+                            CM_FindAndRetrieve(prefab, -diff, deepth + 1, target)
                         end)
                     end
                 end
             elseif k then
-                SendRPCToServer(RPC.MoveItemFromAllOfSlot, k, box, nil)
+                SendRPCToServer(RPC.MoveItemFromAllOfSlot, k, box, target)
             else
             end
         else
@@ -781,28 +784,29 @@ local function CM_SetupMiddleClickStore()
         return best
     end
 
-    TheInput:AddMouseButtonHandler(function(button, down, x, y)
-        if not down then return false end
-        if button ~= MOUSEBUTTON_MIDDLE then return false end
-        if TheInput:IsControlPressed(CONTROL_FORCE_INSPECT)
-            or TheInput:IsControlPressed(CONTROL_FORCE_STACK)
-            or TheInput:IsControlPressed(CONTROL_FORCE_TRADE) then
-            return false
-        end
-        local item = GetItemUnderMouse()
-        if not item or not item.prefab or not ThePlayer then return false end
+    -- 中键收纳迁移到 actionutil 通道 I 的 mousebutton 源；加载期注册用全局处理器，
+    -- 与 autosoul 的中键跳跃共用同一条分发链（两者命中条件互斥）。
+    ActionUtil:RegisterInputHandler(nil, "mousebutton", MOUSEBUTTON_MIDDLE, 0,
+        function(button, down, x, y)
+            if not down then return end
+            if button ~= MOUSEBUTTON_MIDDLE then return end
+            if TheInput:IsControlPressed(CONTROL_FORCE_INSPECT)
+                or TheInput:IsControlPressed(CONTROL_FORCE_STACK)
+                or TheInput:IsControlPressed(CONTROL_FORCE_TRADE) then
+                return
+            end
+            local item = GetItemUnderMouse()
+            if not item or not item.prefab or not ThePlayer then return end
 
-        local aimbox = FindRememberedContainer(item)
+            local aimbox = FindRememberedContainer(item)
 
-        if aimbox then
-            local controller = ThePlayer.components and ThePlayer.components.playercontroller
-            if controller == nil then return false end
-            local ba = BufferedAction(ThePlayer, aimbox, ACTIONS.STORE)
-            controller:RemoteControllerUseItemOnSceneFromInvTile(ba, item)
-            return true
-        end
-        return false
-    end)
+            if aimbox then
+                local controller = ThePlayer.components and ThePlayer.components.playercontroller
+                if controller == nil then return end
+                local ba = BufferedAction(ThePlayer, aimbox, ACTIONS.STORE)
+                controller:RemoteControllerUseItemOnSceneFromInvTile(ba, item)
+            end
+        end)
 end
 
 -- 制作菜单材料悬停高亮 + 右键取物 + 容器绿色高亮

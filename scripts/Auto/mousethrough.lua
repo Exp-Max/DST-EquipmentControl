@@ -1,5 +1,6 @@
 local InventoryUtil = require "util/inventoryutil"
 local PlayerUtil = require "util/playerutil"
+local ActionUtil = require "util/actionutil"
 local MOD_EQUIPMENT_CONTROL = GLOBAL.MOD_EQUIPMENT_CONTROL
 local TheInput = GLOBAL.TheInput
 local EQUIPSLOTS = GLOBAL.EQUIPSLOTS
@@ -136,13 +137,7 @@ local function InputPostInit(input)
             local newinst = findNextValidEntity(self.entitiesundermouse, currentIdx + 1)
 
             if newinst ~= self.hoverinst then
-                if newinst and newinst.Transform then
-                    newinst:PushEvent("mouseover")
-                end
-                if self.hoverinst and self.hoverinst.Transform then
-                    self.hoverinst:PushEvent("mouseout")
-                end
-
+                ActionUtil:PushHoverChange(self.hoverinst, newinst)
                 self.hoverinst = newinst
             end
         end

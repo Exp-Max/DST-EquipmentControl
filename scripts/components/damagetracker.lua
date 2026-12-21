@@ -845,7 +845,9 @@ local DamageTracker = Class(function(self, inst)
     inst:DoPeriodicTask(FRAMES, AnimationRecordMain)
 
     -- ShowMe 数据到达时实时校正血条 + 权威跳字（覆盖本地预测值）
+    -- 与 AnimationRecordMain 共用总开关：关闭时不写血条，保证「常驻组件 + 开关暂停」语义一致
     ShowMeUtil._onDataArrived = function(target, hp)
+        if not CONFIG.HEALTHBAR_ENABLED then return end
         if target and target:IsValid() and target.components.modhealthbar then
             -- 权威跳字：攻击帧记录的 _ec_pre_real_hp 在此消费，与服务器新数据做差值
             if target._ec_pre_real_hp then
@@ -867,6 +869,7 @@ local DamageTracker = Class(function(self, inst)
 
     -- Insight 数据到达时同样校正血条 + 权威跳字（与 ShowMe 统一处理）
     InsightUtil._onDataArrived = function(target, hp)
+        if not CONFIG.HEALTHBAR_ENABLED then return end
         if target and target:IsValid() and target.components.modhealthbar then
             -- 权威跳字：攻击帧记录的 _ec_pre_real_hp 在此消费，与服务器新数据做差值
             if target._ec_pre_real_hp then
@@ -886,5 +889,16 @@ local DamageTracker = Class(function(self, inst)
         end
     end
 end)
+
+-- 血条总开关副作用：隐藏/恢复所有已追踪目标身上的血条实体。
+-- 由 confighud 的 HEALTHBAR_ENABLED 开关在翻转后调用；仅处理已有血条，
+-- 不新建（重新开启后由 AnimationRecordMain 按攻击动画自然再建）。
+function DamageTracker:SetHealthbarEnabled(enabled)
+    for target in pairs(HealthTracker) do
+        if target:IsValid() and target.components.modhealthbar then
+            target.components.modhealthbar:SetHealthbarEnabled(enabled)
+        end
+    end
+end
 
 return DamageTracker

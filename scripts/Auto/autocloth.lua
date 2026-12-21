@@ -22,6 +22,13 @@ local function IsHat(item)   return ItemUtil:IsClothingHat(item) end
 local function IsBody(item)  return ItemUtil:IsClothingBody(item) end
 local function IsGoggle(item) return ItemUtil:IsGoggle(item) end
 
+-- 风暴中护目镜优先级最高。这里刻意用「任意已装备护目镜」判定，而不是
+-- FindEquipped(IsHat) + IsGoggle：护目镜未必被 IsCloth/IsHat 命中（缓存/多装备槽时
+-- 也可能不是第一个匹配项），一旦漏判就会被雨帽/季节帽顶掉，再被 EquipStormGoggles换回来，形成来回震荡。
+local function IsStormGoggleEquipped()
+    return PlayerUtil:IsInStorm() and InventoryUtil:HasEquipped(IsGoggle)
+end
+
 -- 候选衣物来源：主物品栏 + 背包 + 已打开的容器。
 -- 官方 Inventory:CanAccessItem 的判定是：物品的直接 owner 是玩家，
 -- 或其所在 container 正被玩家打开（IsOpenedBy 且非 readonlycontainer）；
@@ -114,8 +121,8 @@ local function EquipRainGear(is_enter, force)
     if head_item and MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.CLOTHINGHAT
             and not head_blocked
             and not (headBlockedByCombat and armorSlots[ItemUtil:GetEquipSlot(head_item)])
-            -- 风暴护目镜优先于雨帽：已在头部戴护目镜时，雨帽不再覆盖它，避免与护目镜反复横跳
-            and not (PlayerUtil:IsInStorm(ThePlayer) and in_head and ItemUtil:IsGoggle(in_head))
+            -- 风暴护目镜优先于雨帽：风暴中已戴护目镜时，雨帽不再覆盖它
+            and not IsStormGoggleEquipped()
             and CanReplace(in_head, is_enter, IsHat, ItemUtil:GetWaterproofValue(in_head), head_val) then
         if is_enter and not force then
             Say("下雨了，自动换帽！")
@@ -188,8 +195,8 @@ local function EquipInsulationClothing(season_type, is_enter, force)
 
     if head_item and MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.CLOTHINGHAT
             and not (headBlockedByCombat and armorSlots[ItemUtil:GetEquipSlot(head_item)])
-            -- 风暴护目镜优先于季节帽：已在头部戴护目镜时，季节帽（如隔热眼球伞）不再覆盖它，避免反复横跳
-            and not (PlayerUtil:IsInStorm(ThePlayer) and in_head and ItemUtil:IsGoggle(in_head))
+            -- 风暴护目镜优先于季节帽：风暴中已戴护目镜时，季节帽（如隔热眼球伞）不再覆盖它
+            and not IsStormGoggleEquipped()
             and CanReplace(in_head, is_enter, IsHat, GetInsulationValue(in_head, season_type), head_val) then
         if is_enter and not force then
             Say(season_type == "winter" and "冬天到了，自动换帽！" or "夏天到了，自动换帽！")
@@ -302,11 +309,12 @@ local function OnReevaluate()
     end
 
     if target_mode == "storm" then
-        EquipStormGoggles()
-        -- 身体仍按雨/季节气需（头部由护目镜占，Equip* 守卫让位）
+        -- 身体仍按雨/季节气需；头部由 IsStormGoggleEquipped 守卫让位给护目镜。
+        -- 护目镜放最后再确一次：即使中途有别的头部装备请求漏过守卫，最终也落在护目镜上。
         if (WorldUtil:IsRaining() or WorldUtil:IsAcidRaining()) and not WorldUtil:IsLunarhailing() then EquipRainGear(true, force) end
         if WorldUtil:IsFreezingTemperature() then EquipInsulationClothing("winter", true, force)
         elseif WorldUtil:IsOverheatTemperature() then EquipInsulationClothing("summer", true, force) end
+        EquipStormGoggles()
     elseif target_mode == "rain" then
         if not force then Say("下雨了，换雨具") end
         EquipRainGear(true, force)

@@ -5,6 +5,15 @@ local quickDeployEnabled = GetModConfigData("QUICK_ACTION_QUICK_DEPLOY")
 
 if quickDeployEnabled then
 
+    local function RemovePlacementPreview(item)
+        if item == nil then return end
+        local preview = item._placement_preview
+        item._placement_preview = nil
+        if preview and preview:IsValid() then
+            preview:Remove()
+        end
+    end
+
     --
     -- 手持可部署物品点击世界 → 远距离部署，将 DEPLOY 替换为 DEPLOY_FLOATING 突破距离限制。
     -- 手持时走官方 placer 预览，无需 EC 介入；右键路径已被下方 RPC 拦截绕过，不会进入此钩子。
@@ -14,6 +23,7 @@ if quickDeployEnabled then
     function PlayerController:DoAction(buffaction, spellbook, ...)
         if self.inst == ThePlayer and
             ActionUtil:IsValidBufferedAction(buffaction) and buffaction.action == ACTIONS.DEPLOY then
+            RemovePlacementPreview(buffaction.invobject)
             buffaction.action = ACTIONS.DEPLOY_FLOATING
         end
         return OldDoAction(self, buffaction, spellbook, ...)
@@ -167,6 +177,8 @@ if quickDeployEnabled then
     --
     local function DeployAtFeet(item)
         if item == nil then return end
+        -- 薇机人部署后实例仍有效，不能只等 OnUpdate 的失效检查清理虚影。
+        RemovePlacementPreview(item)
         local x, y, z = ThePlayer.Transform:GetWorldPosition()
         GLOBAL.SendRPCToServer(RPC.ControllerActionButtonDeploy, item, x, z, 0, true, nil, false)
     end
@@ -186,13 +198,6 @@ if quickDeployEnabled then
             end
         end
         return OldSendRPCToServer(code, ...)
-    end
-
-    local function RemovePlacementPreview(item)
-        if item._placement_preview and item._placement_preview:IsValid() then
-            item._placement_preview:Remove()
-            item._placement_preview = nil
-        end
     end
 
     --
@@ -237,6 +242,7 @@ if quickDeployEnabled then
 
         placer.OnUpdate = function(self, dt)
             if not item:IsValid() or not item.replica.inventoryitem
+                or not item.replica.inventoryitem:IsHeld()
                 or not item.replica.inventoryitem:IsDeployable(GLOBAL.ThePlayer) then
                 RemovePlacementPreview(item)
                 return

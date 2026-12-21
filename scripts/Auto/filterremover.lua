@@ -9,10 +9,11 @@
 --   （modinfo 里的 FILTER_XXX 配置项保留但不再读取，改由本运行时表 + UI 实时控制。）
 --
 -- 【两类 Hook】游戏把滤镜推给画面的方式分两种，对应两套实时机制（详见各节注释）：
---   · 每帧型（第三/五节）：OnUpdate 里持续写显示状态 => 每帧读表即可，天然实时。
---   · 边沿型（第二/四/六/七节）：只在事件发生时被调一次（SetLunacyEnabled、ToggleGoggles…）
---      => 光读表不够，拨开关后没人再调就永远不刷新。这类走「重放」：记下最后一次调用参数，
---         SetFilterRemoved 翻转 key 时用原参数把 wrapper 重跑一遍 => 立刻生效。
+--   · 每帧型（第三节、第五节的内置风暴覆盖层）：OnUpdate 里持续写显示状态 => 每帧读表即可，天然实时。
+--   · 边沿型（第二/四/六/七节，以及第五节末尾的勋章时空迷雾）：只在事件发生时被调一次
+--     （SetLunacyEnabled、ToggleGoggles、dust:Show()…）=> 光读表不够，拨开关后没人再调就
+--     永远不刷新。这类走「重放」：记下最后一次调用参数，SetFilterRemoved 翻转 key 时用原参数
+--     把 wrapper 重跑一遍 => 立刻生效。
 --
 -- 【注册时机】所有 AddClassPostConstruct / AddGamePostInit 一律顶层注册（modimport 加载）：
 --   HUD（screens/playerhud、widgets/*over 等）在 prefabs/player_common.lua 的 ActivateHUD 就已构建，
@@ -576,12 +577,83 @@ if FILTERS_ENABLED then
     AddClassPostConstruct("widgets/moonstormover",             Hooker_StealthKey("FILTER_MOONSTORM",  true, "dust"))
     AddClassPostConstruct("widgets/moonstormover_lightning",   Hooker_StealthKey("FILTER_MOONSTORM",  false, "lightning"))
     AddClassPostConstruct("widgets/miasmaover",                Hooker_StealthKey("FILTER_MIASMA",     true, "clouds"))
-    -- 时空迷雾覆盖层由勋章模组（1909182187）提供：未启用该模组时模块不存在，
-    -- 无条件 AddClassPostConstruct 会在 modimport 阶段抛 "module ... not found" 并中断整个 filterremover。
-    -- 先探测模块可加载性，存在才挂钩（模组不在时该 widget 本就构造不出来）。
-    if pcall(require, "widgets/medal_spacetimedustover") then
-        AddClassPostConstruct("widgets/medal_spacetimedustover", Hooker_StealthKey("FILTER_SPACETIME_MIST", true))
-    end
+    ---------------------------------------------------------------------------
+    -- 时空迷雾覆盖层（勋章模组 1909182187，边沿型）
+    --
+    -- 不能在这里 require：DST 是「先加当前 mod 的 scripts 路径，紧接着加载它的
+    -- modmain」，EC 早于勋章，此刻勋章路径还没进 package.path；pcall 会静默失败，
+    -- AddClassPostConstruct 永远不注册（日志里是一串跨 mod refused path，且无
+    -- LUA ERROR）。改到 AddGamePostInit 后从 package.loaded 取勋章已 require 过的
+    -- class：没启用勋章时表里没这个 key，直接跳过，既不 require 也不报错。
+    --
+    -- 这个 widget 没有 OnUpdate，也没 StartUpdating；显隐完全由
+    -- Medal_SpacetimestormOver:ApplyLevels() 调 dust:Show()/Hide() 驱动。
+    -- 所以钩 Show/Hide 的边沿，而不是套 OnUpdate。
+    -- 压制走 StealthHide（只藏 entity、不改 shown）：勋章靠 dust.shown 决定
+    -- PushMix/PlaySound，若改走 Widget:Hide 会让它每帧误判为"刚显示"而重复推音效。
+    ---------------------------------------------------------------------------
+    AddGamePostInit(function()
+        local dust_class = package.loaded["widgets/medal_spacetimedustover"]
+        if type(dust_class) ~= "table" then return end
+
+        local function GetMethod(cls, name)
+            while cls ~= nil do
+                local m = rawget(cls, name)
+                if m ~= nil then return m end
+                cls = rawget(cls, "_base")
+            end
+        end
+
+        local Show_old = GetMethod(dust_class, "Show")
+        local Hide_old = GetMethod(dust_class, "Hide")
+        if Show_old == nil or Hide_old == nil then return end
+        if rawget(dust_class, "_ec_mist_hooked") then return end
+        rawset(dust_class, "_ec_mist_hooked", true)
+
+        local dust_instances = setmetatable({}, { __mode = "k" })
+
+        local function SuppressDust(w)
+            if w._ec_mist_suppressed then return end
+            w._ec_mist_suppressed = true
+            StealthHide(w)
+        end
+
+        local function RestoreDust(w)
+            if not w._ec_mist_suppressed then return end
+            w._ec_mist_suppressed = false
+            StealthShow(w)
+        end
+
+        dust_class.Show = function(self, ...)
+            dust_instances[self] = true
+            self._ec_mist_want_shown = true
+            Show_old(self, ...)
+            if FILTER_STATE.FILTER_SPACETIME_MIST then
+                SuppressDust(self)
+            else
+                self._ec_mist_suppressed = false
+            end
+        end
+
+        dust_class.Hide = function(self, ...)
+            dust_instances[self] = true
+            self._ec_mist_want_shown = false
+            self._ec_mist_suppressed = false
+            Hide_old(self, ...)
+        end
+
+        RegisterReplay("FILTER_SPACETIME_MIST", function()
+            for w in pairs(dust_instances) do
+                if w._ec_mist_want_shown then
+                    if FILTER_STATE.FILTER_SPACETIME_MIST then
+                        SuppressDust(w)
+                    else
+                        RestoreDust(w)
+                    end
+                end
+            end
+        end)
+    end)
 
     ---------------------------------------------------------------------------
     -- 六、装备/物品视觉类覆盖层（事件驱动 => HookOverlay + 重放）

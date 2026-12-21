@@ -84,6 +84,8 @@ local function SetPenaltyOverlay(bar_data, self, penalty_pct)
 end
 
 local function SetBarValue(bar_data, self, percent, current, maxValue)
+    -- 记住最后一次百分比：总开关重新开启时据此恢复该条该不该显示
+    bar_data.last_percent = percent
     if percent > 0 then
         local newwidth = bar_data.bar.fill_width * percent
         bar_data.bar.Label:SetText(math.floor(current) .. " / " .. maxValue)
@@ -208,6 +210,16 @@ function HealthBar:SetAllVisible(visible)
         if k ~= "shield" then
             SetBarVisible(bar_data, visible)
         end
+    end
+end
+
+-- 血条总开关：关闭时隐藏所有条，重新开启时按 last_percent 精确恢复
+-- （有数据且 percent>0 的条才恢复，从不显示无数据的 hunger/sanity/shield）
+function HealthBar:SetHealthbarEnabled(enabled)
+    self.enabled = enabled
+    for _, bar_data in pairs(self.bars) do
+        local has_value = bar_data.last_percent ~= nil and bar_data.last_percent > 0
+        SetBarVisible(bar_data, enabled and has_value)
     end
 end
 

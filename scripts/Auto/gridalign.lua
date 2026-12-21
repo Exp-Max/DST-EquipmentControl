@@ -15,19 +15,20 @@
 --     所以改成一次性中和 inst.Show，而不是每帧重设。
 --   * 无额外美术资源、无每物品间距、无变色。
 --
--- 两个网格的边界（唯一判据 = 当前左键动作，二者互斥，任何时刻只显示一个）：
+-- 两个网格的边界（当前动作配合官方 placer 状态，二者互斥，任何时刻只显示一个）；
+-- 另有一层独立的白色地皮方框（6c），只跟随建造光标所在瓦片，不与网格计数冲突：
 --   * 官方建造网格 —— BUILD / DEPLOY（放置）：官方 placer 自带，本模块只做增强
 --     （放开船、顶点取整、插 16x16 档位、隐藏虚影），绝不另起一套；
 --     地皮 / 墙体这类不适用网格的交给官方自己的吸附规则（见 NonGridModes）。
---   * 我们的对齐网格 —— DROP（落点）：官方这一档压根不建网格，才需要我们补上；
---     载体仍是官方 gridplacer，所以显示出来的是同一套官方贴片。
---   建造模式下左键若被判成 DROP，官方那个照常显示（我们不再另起网格接管）。
+--   * 我们的对齐网格 —— DROP（落点）：只有当前动作是 DROP 且没有官方 placer 时显示；
+--     建造/部署物品继续使用官方网格，DROP 的实际落点仍走同一套吸附计算。
 --
 -- 借鉴建筑对齐 Pro（3507292297）的三处设计：
 --   1. 官方档位表「有序插入」+ 条目打标记，可精确插撤
 --   2. placer hook 用 substitute / overlay 双模式包装，原生函数永远保留
 --   3. 落点用「单一 snappos 源头」：先算好，再统一 SetActionPoint，
 --      保证显示用与最终落点是同一个值
+--   4. 建造光标下的白色地皮方框（Tile Outline）：用官方 tile_outline 预制实现
 --   另：船上以平台中心为吸附原点（官方 placer 只处理旋转，不处理吸附原点）
 -------------------------------------------------------------------------------
 
@@ -36,7 +37,16 @@ if MEC == nil or MEC.CONFIG == nil then return end
 local CONFIG = MEC.CONFIG
 
 local GAU = require("util/gridalignutil")
+local ItemUtil = require("util/itemutil")
+local PlayerUtil = require("util/playerutil")
 MEC.GridAlignUtil = GAU   -- 挂到 MOD_EQUIPMENT_CONTROL，供其它模块复用
+
+-- 锄地网格档位（互斥）：0=关 / 1=2x2 / 2=3x3 / 3=4x4 / 4=六边形。
+-- 总开关一关立即返回 0，不留任何吸附/标记残留。
+local function FarmMode()
+    if not CONFIG.GRIDALIGN_ENABLED then return GAU.FARM_OFF end
+    return CONFIG.GRIDALIGN_FARM or GAU.FARM_OFF
+end
 
 -- 总开关优先：关掉时所有细分开关一律视为关（含隐藏虚影这类附加项），
 -- 保证「总开关一关，本模块所有改动立刻失效」，不留残留状态。
@@ -50,6 +60,16 @@ local function EffectiveAlpha()
     if not CONFIG.GRIDALIGN_ENABLED then return 1.0 end
     if not CONFIG.GRIDALIGN_TRANSPARENCY then return 1.0 end
     return CONFIG.GRIDALIGN_ALPHA or 0.6
+end
+
+-- 所有网格实体共用同一套透明度处理：保留官方/农田网格当前的 RGB，
+-- 只覆盖可见实体的 alpha；隐藏的官方辅助格仍保持 alpha=0。
+local function ApplyGridEntityAlpha(ent, force)
+    if ent == nil or not ent:IsValid() or ent.AnimState == nil then return end
+    local r, g, b, a = ent.AnimState:GetMultColour()
+    if force or a > 0 then
+        ent.AnimState:SetMultColour(r, g, b, EffectiveAlpha())
+    end
 end
 
 -- 顶点模式（对齐到自身网格线交点 / 分割线）对「除基础 1x1 外的所有网格」启用：
@@ -75,6 +95,13 @@ local Vector3   = G.Vector3
 local ACTIONS   = G.ACTIONS or {}
 local DEPLOYMODE = G.DEPLOYMODE or {}
 
+-- 与官方建筑对齐一致：按住临时自由放置键时，农田网格只让路，不改动作坐标。
+local function FarmFreePlacement()
+    return G.TheInput ~= nil
+        and G.TheInput:IsControlPressed(G.CONTROL_AXISALIGNEDPLACEMENT_TOGGLEMOD)
+end
+
+-- 用官方部署权限识别能力，兼容获得 plantkin 等能力的角色，不绑定角色 prefab。
 local Placer           = require("components/placer")
 local PlayerController = require("components/playercontroller")
 
@@ -156,6 +183,10 @@ end
 -------------------------------------------------------------------------------
 WrapSubstitute(Placer, "GetAxisAlignedPlacementTransform")
 Placer.ga_sGetAxisAlignedPlacementTransform = function(self, original, x, y, z, ignorescale, ...)
+    if self.ga_farm_seed then
+        local sx, sz = GAU:FarmSpot(x, z, FarmMode())
+        return sx, y, sz
+    end
     local h = self.axisalignedhelpers
     if h == nil then
         return original(self, x, y, z, ignorescale, ...)
@@ -312,20 +343,26 @@ end)
 -- 后处理：保留官方校验色 RGB，只将可见瓦片的 alpha 覆写为配置值。
 WrapOverlay(Placer, "OnUpdate")
 Placer.ga_oOnUpdate = function(self, dt)
-    local alpha = EffectiveAlpha()
-    if alpha >= 1.0 then return end
     local helpers = self.axisalignedhelpers
     if helpers == nil then return end
     local cache = helpers.cache
     if cache == nil then return end
+    -- 种子模式由下面的 farm_marks 池统一绘制，隐藏官方 placer 自带的
+    -- 辅助实体，避免同一位置出现两套网格。
+    if self.ga_farm_seed then
+        helpers.visible = false
+        for _, v in ipairs(cache) do
+            local ent = v.ent
+            if ent ~= nil and ent:IsValid() then ent:Hide() end
+        end
+        return
+    end
+    if EffectiveAlpha() >= 1.0 then return end
     for _, v in ipairs(cache) do
         local ent = v.ent
         if ent ~= nil and ent:IsValid() then
-            local r, g, b, a = ent.AnimState:GetMultColour()
-            -- 仅动当前显示的格子（官方 a=1=可见，a=0=该格不亮），保留原始红/绿色
-            if a > 0 and a ~= alpha then
-                ent.AnimState:SetMultColour(r, g, b, alpha)
-            end
+            -- 仅动当前显示的格子（官方 a=1=可见，a=0=该格不亮），保留原始红/绿色。
+            ApplyGridEntityAlpha(ent)
         end
     end
 end
@@ -369,6 +406,33 @@ local function IsNonGridPlacement(pc, buffaction)
     return false
 end
 
+-- 角色可直接种植的种子复用官方 deployplacer。只在官方确认该玩家能部署种子时
+-- 强制开启该 placer 的轴对齐，并把落点变换接到同一套 FarmSpot 网格。
+WrapSubstitute(Placer, "SetBuilder")
+Placer.ga_sSetBuilder = function(self, original, builder, recipe, invobject, ...)
+    local ret = original(self, builder, recipe, invobject, ...)
+    local farmseed = builder ~= nil and builder == G.ThePlayer
+        and ItemUtil:IsFarmSeed(invobject)
+        and PlayerUtil:CanPlantSeeds(builder)
+        and ItemUtil:IsDeployable(invobject, builder)
+        and self.axisalignedplacementallowedbyitem == true
+        and FarmMode() ~= GAU.FARM_OFF
+    if farmseed then
+        self.ga_farm_seed = true
+        self.axisalignedplacement = true
+    else
+        self.ga_farm_seed = nil
+    end
+    return ret
+end
+
+-- 采用同一套 substitute 包装，自绘农田标记取代种子 placer 的建造网格标记。
+WrapSubstitute(Placer, "UpdateAxisAlignedHelpers")
+Placer.ga_sUpdateAxisAlignedHelpers = function(self, original, dt)
+    if self.ga_farm_seed then return end
+    return original(self, dt)
+end
+
 local SNAP_ACTIONS = {}
 local function BuildSnapActionSet()
     SNAP_ACTIONS = {}
@@ -378,19 +442,65 @@ local function BuildSnapActionSet()
 end
 BuildSnapActionSet()
 
+-- 丢弃落点 = 丢弃网格画出的同一个格点。视觉与执行共用此函数，
+-- 保证「网格画在哪，物品就落到哪」（与种植网格 FarmSpot 的共用方式一致）。
+-- 船上以平台中心为原点，否则用世界原点；顶点对齐随 GRIDALIGN_VERTEX / 档位。
+local function DropGridPoint(x, z, entity)
+    local intervals = GAU:GetIntervals()
+    if intervals == nil or intervals == 0 then return x, z end
+    local px, pz = GAU:GetPlatformOrigin(x, z, entity)
+    local ox, oz = GAU:GetWorldOffset()
+    if px ~= nil then ox, oz = px, pz end
+    return GAU:SnapAxis(x, z, intervals, ox, oz, VertexEnabled(intervals))
+end
+
 -- 本模块只提供「吸附决策」，包装与分发一律走 actionutil 的通道
 -- （与 autotool / quickdeploy / automedal 等模块的复用方式一致）
 local ActionUtil = require "util/actionutil"
 
 ActionUtil:RegisterActionPointSnap(nil, 0, function(pc, buffaction, pt)
     if not CONFIG.GRIDALIGN_ENABLED or pt == nil then return nil end
+    -- 锄地网格：TILL 走独立档位，吸附到耕地瓦片内最近的锄地点。
+    -- 批量锄地不做；这里只改落点，动作仍由官方 Cmd + RPC 执行。
+    local farmmode = FarmMode()
+    if farmmode ~= GAU.FARM_OFF and buffaction ~= nil and buffaction.action == ACTIONS.TILL then
+        if FarmFreePlacement() then return nil end
+        if Vector3 == nil then return nil end
+        local fx, fz = GAU:FarmSpot(pt.x, pt.z, farmmode)
+        return Vector3(fx, 0, fz)
+    end
+    -- 可直接部署的种子使用与预览 placer 相同的农田格点。
+    local item = buffaction ~= nil and buffaction.invobject or nil
+    if farmmode ~= GAU.FARM_OFF and buffaction ~= nil
+        and buffaction.action == ACTIONS.DEPLOY
+        and ItemUtil:IsFarmSeed(item)
+        and PlayerUtil:CanPlantSeeds(pc ~= nil and pc.inst or nil)
+        and ItemUtil:IsDeployable(item, pc ~= nil and pc.inst or nil)
+    then
+        if FarmFreePlacement() then return nil end
+        if Vector3 == nil then return nil end
+        local fx, fz = GAU:FarmSpot(pt.x, pt.z, farmmode)
+        return Vector3(fx, 0, fz)
+    end
     -- 地皮 / 墙体这类有自己的吸附规则，网格不适用（理由见 NonGridModes）
     if IsNonGridPlacement(pc, buffaction) then return nil end
+
+    -- 丢弃：显式走丢弃网格的同一个格点函数（视觉与落点严格同源）。
+    -- 鼠标点击路径 buffaction.action == DROP；快捷丢弃路径 buffaction == nil，
+    -- 两者都要求 GRIDALIGN_DROP 开启。
+    if OptOn("GRIDALIGN_DROP") then
+        local is_drop = buffaction == nil or buffaction.action == ACTIONS.DROP
+        if is_drop then
+            if Vector3 == nil then return nil end
+            local x, z = DropGridPoint(pt.x, pt.z, pc and pc.inst)
+            return Vector3(x, 0, z)
+        end
+    end
+
     if buffaction ~= nil then
-        -- 鼠标点击路径：只吸附配置的动作
+        -- 鼠标点击路径：其余动作只吸附配置的动作
         if not SNAP_ACTIONS[buffaction.action] then return nil end
-    elseif not OptOn("GRIDALIGN_DROP") then
-        -- 快捷丢弃路径（无 BufferedAction）
+    else
         return nil
     end
     -- 在船上用船中心当原点，否则用世界原点
@@ -402,77 +512,357 @@ ActionUtil:RegisterActionPointSnap(nil, 0, function(pc, buffaction, pt)
 end)
 
 -------------------------------------------------------------------------------
--- 6. 网格视觉：只保留「真实地皮分界线」（见 6b）
+-- 6. 网格视觉：官方轴对齐实体、丢弃网格、锄地/种植标记统一使用
+--    axisalignedplacement_outline；透明度统一走 EffectiveAlpha。
 --    早期的「跟随鼠标的统一网格」(grid_carrier) 已移除——它和真实地皮分界线
 --    同时出现、且要接管官方建造网格，体验拧巴。现在：
---      · 丢弃/放置的吸附仍由第 5 节的 RegisterActionPointSnap 通道负责
---        （落点吸附到瓦片中心，与真实地皮分界线一致）；
---      · 唯一的网格视觉就是 6b 的 tile_outline：钉死在真实地皮上、不跟随鼠标自由飘，
---        且只由总开关决定显隐（见 OnUpdate），与丢弃/建造/部署都无关。
+--      · 丢弃/放置的吸附仍由第 5 节的 RegisterActionPointSnap 通道负责；
+--      · 丢弃网格（6b）与锄地/种植标记按当前动作互斥显示，避免重复绘制。
 -------------------------------------------------------------------------------
 
 
 -------------------------------------------------------------------------------
--- 6b. 独立的地皮方框（真实地皮分界线）
---     直接用官方现成 prefab「tile_outline」（gridplacer.lua 注册）：它只是画地皮
---     方格的纯视觉实体，没有 placer 组件、没有轴对齐/吸附逻辑，比自起 gridplacer
---     简得多。每帧在 OnUpdate 里钉到 GetTileCenterPoint(光标所在格)，
---     画的就是真实地皮四条边，不跟随鼠标自由飘。
---     显隐只由总开关决定（见 OnUpdate：总开关开则每帧钉到光标格、关则隐藏），
---     与丢弃/建造/部署都无关，是常驻的真实地皮参考线。
+-- 6b. 独立的丢弃网格（与耕地网格 farm_marks 分开的一套）
+--     复用建造的格点数量（GAU:GetIntervals，格距 1/intervals）与顶点对齐
+--     （SnapAxis 的 vertex 模式），中心与第 5 节 DROP 吸附共用
+--     SnapWorldPlatform(vertex=VertexEnabled) —— 看到的格子与丢下去的落点同一套。
+--     网格由 axisalignedplacement_outline 的对应尺寸动画绘制，池化复用；颜色与原版建造网格一致。
+--     建造/部署时让位官方网格（同一物品既可建造又可丢弃时不重叠）；
+--     锄地网格优先，二者也不重叠。
 -------------------------------------------------------------------------------
-local tile_outline = nil   -- 真实地皮分界线实体（官方 tile_outline prefab）
+local DROP_GRID_RADIUS = 2  -- 中心外各 2 格，共 5x5
+local drop_marks = {}
+local DROP_GRID_SCALES = {
+    { scale = 0.5, anim = "halfunit" },
+    { scale = 1.0, anim = "unit" },
+    { scale = 2.0, anim = "doubleunit" },
+    { scale = 4.0, anim = "tileunit" },
+}
 
-local function GetTileOutline()
-    if tile_outline ~= nil and tile_outline:IsValid() then return tile_outline end
-    tile_outline = nil
-    local inst = G.SpawnPrefab("tile_outline")
-    if inst == nil then return nil end
-    tile_outline = inst
-    return inst
-end
-
-local function DestroyTileOutline()
-    if tile_outline ~= nil then
-        if tile_outline:IsValid() then tile_outline:Remove() end
-        tile_outline = nil
+-- 与官方 Placer:GetNearestAnimationAndFactorForScale 一致：每张贴片宽度
+-- 随单格尺寸 1/intervals 缩放，避免细网格相互覆盖、粗网格之间留白。
+local function SetDropMarkScale(mark, intervals)
+    local cellscale = 1 / intervals
+    local nearest = DROP_GRID_SCALES[1]
+    local distance = math.abs(cellscale - nearest.scale)
+    for i = 2, #DROP_GRID_SCALES do
+        local candidate = DROP_GRID_SCALES[i]
+        local nextdistance = math.abs(cellscale - candidate.scale)
+        if nextdistance < distance then
+            nearest, distance = candidate, nextdistance
+        else
+            break
+        end
+    end
+    local animscale = cellscale / nearest.scale
+    if mark.ga_drop_anim ~= nearest.anim or mark.ga_drop_animscale ~= animscale then
+        mark.ga_drop_anim, mark.ga_drop_animscale = nearest.anim, animscale
+        mark.AnimState:PlayAnimation(nearest.anim)
+        mark.AnimState:SetScale(animscale, animscale)
     end
 end
 
--- overlay 模式：先跑官方 OnUpdate，再处理「真实地皮分界线」
---   唯一的网格视觉就是 tile_outline（6b）：钉死在真实地皮上、不跟随鼠标自由飘，
---   总开关开 + 玩家处于建造/部署/丢弃模式（LMBaction 匹配或持有 placer/deployplacer）时显示。
+local function GetDropMark(i)
+    local mark = drop_marks[i]
+    if mark == nil or not mark:IsValid() then
+        mark = G.SpawnPrefab("axisalignedplacement_outline")
+        drop_marks[i] = mark
+    end
+    return mark
+end
+
+local function HideDropGrid()
+    for _, mark in ipairs(drop_marks) do
+        if mark:IsValid() then mark:Hide() end
+    end
+end
+
+local function DestroyDropGrid()
+    for _, mark in ipairs(drop_marks) do
+        if mark:IsValid() then mark:Remove() end
+    end
+    drop_marks = {}
+end
+
+-- 以吸附后的中心格为原点铺一片格点；格距与官方建造网格一致，落在网格线交点。
+local function UpdateDropGrid(self, cx, cz)
+    local intervals = GAU:GetIntervals()
+    if intervals == nil or intervals == 0 then return end
+    -- 与落点吸附共用同一格点：画出来的中心格就是物品会落下的格。
+    local sx, sz = DropGridPoint(cx, cz, self.inst)
+    local step = 1 / intervals
+    local alpha = EffectiveAlpha()
+    local k = 1
+    for i = -DROP_GRID_RADIUS, DROP_GRID_RADIUS do
+        for j = -DROP_GRID_RADIUS, DROP_GRID_RADIUS do
+            local mark = GetDropMark(k)
+            mark.Transform:SetPosition(sx + i * step, 0, sz + j * step)
+            SetDropMarkScale(mark, intervals)
+            mark.AnimState:SetMultColour(0, 1, 0, alpha)
+            mark.AnimState:SetAddColour(0.25, 0.75, 0, 0)
+            mark:Show()
+            k = k + 1
+        end
+    end
+    for m = k, #drop_marks do
+        if drop_marks[m]:IsValid() then drop_marks[m]:Hide() end
+    end
+end
+
+-- 只在官方轴对齐网格实际显示时让它独占画面；placer 存在但网格未开启时，
+-- 仍可显示 DROP 网格。丢弃吸附始终走上面的 DropGridPoint。
+local function IsOfficialGridVisible(self)
+    local function has_visible_grid(inst)
+        local placer = inst ~= nil and inst:IsValid()
+            and inst.components ~= nil and inst.components.placer or nil
+        local helpers = placer ~= nil and placer.axisalignedhelpers or nil
+        return helpers ~= nil and helpers.visible == true
+    end
+    return has_visible_grid(self.placer) or has_visible_grid(self.deployplacer)
+end
+
+-------------------------------------------------------------------------------
+-- 6c. 地皮白色方框（借自建筑对齐 Pro 的 Tile Outline）
+--     无独立配置项，随几何对齐总开关默认启用。
+--     用官方 tile_outline 预制（无 placer 组件，不受隐藏虚影开关影响），
+--     跟随当前建造/部署 placer 所在瓦片的中心，只画一块，池化复用。
+-------------------------------------------------------------------------------
+local tile_outline = nil
+
+local function DestroyTileOutline()
+    if tile_outline ~= nil and tile_outline:IsValid() then
+        tile_outline:Remove()
+    end
+    tile_outline = nil
+end
+
+local function HideTileOutline()
+    if tile_outline ~= nil and tile_outline:IsValid() then
+        tile_outline:Hide()
+    end
+end
+
+local function UpdateTileOutline(self)
+    if not CONFIG.GRIDALIGN_ENABLED or self.terraformer ~= nil then
+        HideTileOutline()
+        return
+    end
+    local target = self.placer or self.deployplacer
+    if target == nil or not target:IsValid() then
+        HideTileOutline()
+        return
+    end
+    local placer = target.components and target.components.placer or nil
+    if placer ~= nil and placer.snap_to_tile then
+        HideTileOutline()   -- 地皮/整格放置本身已有官方方框，避免重复
+        return
+    end
+    local x, y, z = target.Transform:GetWorldPosition()
+    local tx, ty, tz = G.TheWorld.Map:GetTileCenterPoint(x, y, z)
+    if tx == nil then
+        HideTileOutline()
+        return
+    end
+    if tile_outline == nil or not tile_outline:IsValid() then
+        tile_outline = G.SpawnPrefab("tile_outline")
+        if tile_outline == nil then return end
+        tile_outline.AnimState:SetLayer(G.LAYER_WORLD)
+        tile_outline.AnimState:SetMultColour(1, 1, 1, 1)
+    end
+    tile_outline.Transform:SetPosition(tx, ty, tz)
+    tile_outline:Show()
+end
+
+-------------------------------------------------------------------------------
+-- 6d. 锄地网格（手持锄 + 光标在耕地地皮时显示）
+--     地面标记用官方 axisalignedplacement_outline（gridplacer.lua 注册），池化复用；
+--     绿=可锄 / 红=被挡 / 亮=本次点击会锄的那一点（与吸附落点同源，见第 5 节）。
+--     只显示光标所在的一块瓦片，并让地与白色方框（6c）互斥；
+--     手持锄落在耕地时显示锄地网格、隐藏白色方框，否则反之。
+--     不写死锄头 prefab：用官方右键动作 TILL 判定（同 Grid & Garden 的 IsTill）。
+-------------------------------------------------------------------------------
+local FARM_GOOD = { mult = { 0, 1, 0, 1 }, add = { 0.25, 0.75, 0, 0 }, anim = "unit" }
+local FARM_BAD  = { mult = { 1, 0, 0, 1 }, add = { 0.75, 0.25, 0, 0 }, anim = "unit_x" }
+local farm_marks = {}          -- 锄地与种植共用的贴片实体池
+local farm_spots = {}          -- 当前瓦片的格点
+local farm_shown_tile = nil
+local farm_shown_mode = nil
+local farm_shown_seed = nil
+local farm_check_index = 1
+local FARM_CHECKS_PER_FRAME = 12
+
+local function GetFarmMark(i)
+    local mark = farm_marks[i]
+    if mark == nil or not mark:IsValid() then
+        mark = G.SpawnPrefab("axisalignedplacement_outline")
+        farm_marks[i] = mark
+    end
+    return mark
+end
+
+local function PaintFarmMark(mark, look, target)
+    local alpha = EffectiveAlpha()
+    if mark.ga_farm_look == look
+        and mark.ga_farm_target == target
+        and mark.ga_farm_alpha == alpha
+    then
+        return
+    end
+    mark.ga_farm_look, mark.ga_farm_target = look, target
+    mark.ga_farm_alpha = alpha
+    mark.AnimState:PlayAnimation(look.anim)
+    mark.AnimState:SetMultColour(look.mult[1], look.mult[2], look.mult[3], alpha)
+    if target then
+        mark.AnimState:SetAddColour(0.8, 0.8, 0.8, 0)
+        mark.AnimState:SetScale(1.3, 1.3)
+    else
+        mark.AnimState:SetAddColour(G.unpack(look.add))
+        mark.AnimState:SetScale(1, 1)
+    end
+end
+
+local function HideFarmMarks()
+    for _, mark in ipairs(farm_marks) do
+        if mark:IsValid() then mark:Hide() end
+    end
+    farm_shown_tile = nil
+    farm_shown_seed = nil
+end
+
+local function DestroyFarmMarks()
+    for _, mark in ipairs(farm_marks) do
+        if mark:IsValid() then mark:Remove() end
+    end
+    farm_marks = {}
+    farm_spots = {}
+    farm_shown_tile = nil
+    farm_shown_seed = nil
+end
+
+-- automedal 注入手持种子右键栽种动作时置位的种植网格标记。
+-- 校验 active GUID，确保种子仍在手上；松手/换物后立即失效，避免网格残留。
+local function GetPlantGridPoint()
+    local mark = MEC._ec_plant_grid_point
+    if mark == nil then return nil end
+    local player = G.ThePlayer
+    if player == nil or player.replica == nil or player.replica.inventory == nil then return nil end
+    local active = player.replica.inventory:GetActiveItem()
+    if mark.guid ~= nil then
+        if active == nil or active.GUID ~= mark.guid then return nil end
+    elseif active == nil then
+        return nil
+    end
+    return mark
+end
+
+-- 返回当前锄地/种植网格落点、是否为种子模式；不满足条件返回 nil
+local function FarmFocus(self, mode)
+    if mode == GAU.FARM_OFF then return nil end
+    if FarmFreePlacement() then return nil end
+    local deployplacer = self.deployplacer
+    local placer = deployplacer ~= nil and deployplacer.components
+        and deployplacer.components.placer or nil
+    if placer ~= nil and placer.ga_farm_seed and placer:IsAxisAlignedPlacement() then
+        return deployplacer:GetPosition(), true
+    end
+    -- 手持作物种子的右键栽种动作由 automedal 注入（无官方 deployplacer）。
+    -- 注入满足（手持种子 + 库存植物勋章 + 悬停陆地）时它置位本标记，此时按种子模式显示种植网格。
+    local plantpt = GetPlantGridPoint()
+    if plantpt ~= nil then
+        local pt = Vector3(plantpt.x, 0, plantpt.z)
+        return pt, true
+    end
+    local act = self:GetRightMouseAction()
+    if act == nil or act.action ~= ACTIONS.TILL then return nil end
+    local pt = act.GetActionPoint and act:GetActionPoint() or nil
+    if pt == nil then return nil end
+    if not G.TheWorld.Map:IsFarmableSoilAtPoint(pt.x, pt.y, pt.z) then return nil end
+    return pt, false
+end
+
+local function UpdateFarm(self, mode, pt, seed)
+    local tx, ty = G.TheWorld.Map:GetTileCoordsAtPoint(pt.x, pt.y, pt.z)
+    local tilekey = tx .. "," .. ty
+    if tilekey ~= farm_shown_tile or mode ~= farm_shown_mode or seed ~= farm_shown_seed then
+        farm_spots = {}
+        -- 锄地和种植都只显示鼠标所在的这一块地皮；种子模式只是把
+        -- CanTillSoilAtPoint 的第四个参数设为 true，允许普通地面播种。
+        for _, spot in ipairs(GAU:FarmSpots(tx, ty, mode) or {}) do
+            spot.ok = G.TheWorld.Map:CanTillSoilAtPoint(spot.x, 0, spot.z, seed)
+            farm_spots[#farm_spots + 1] = spot
+        end
+        farm_shown_tile, farm_shown_mode = tilekey, mode
+        farm_shown_seed = seed
+        farm_check_index = 1
+    else
+        -- 当前地块的标记分帧校验，当前目标点在下方每帧即时校验。
+        for _ = 1, math.min(FARM_CHECKS_PER_FRAME, #farm_spots) do
+            local spot = farm_spots[farm_check_index]
+            spot.ok = G.TheWorld.Map:CanTillSoilAtPoint(spot.x, 0, spot.z, seed)
+            farm_check_index = farm_check_index % #farm_spots + 1
+        end
+    end
+
+    local fx, fz = GAU:FarmSpot(pt.x, pt.z, mode)
+    for i, spot in ipairs(farm_spots) do
+        local target = math.abs(spot.x - fx) < 0.01 and math.abs(spot.z - fz) < 0.01
+        if target then
+            spot.ok = G.TheWorld.Map:CanTillSoilAtPoint(fx, 0, fz, seed)
+        end
+        local mark = GetFarmMark(i)
+        mark.Transform:SetPosition(spot.x, 0, spot.z)
+        PaintFarmMark(mark, spot.ok and FARM_GOOD or FARM_BAD, target)
+        mark:Show()
+    end
+    for i = #farm_spots + 1, #farm_marks do
+        if farm_marks[i]:IsValid() then farm_marks[i]:Hide() end
+    end
+end
+
+-- overlay 模式：先跑官方 OnUpdate，再处理网格视觉
 WrapOverlay(PlayerController, "OnUpdate")
 PlayerController.ga_oOnUpdate = function(self)
     if G.ThePlayer == nil then
-        DestroyTileOutline()   -- 玩家离场，销毁避免实体残留
+        DestroyDropGrid()   -- 玩家离场，销毁避免实体残留
+        DestroyFarmMarks()
+        DestroyTileOutline()
         return
     end
-    -- 真实地皮分界线（参考框）：总开关开 + 左键动作是建造/部署/丢弃，或玩家正持有建造虚影时显示。
-    -- 它画出真实地皮分割线，配合官方建造网格的顶点对齐（见 GetAxisAlignedPlacementTransform），
-    -- 让玩家能看清「官方建造网格生成在分割线上」的位置。
+
+    -- 锄地网格优先：手持锄 + 光标在耕地地皮时显示，并隐藏丢弃网格（二者互斥）。
+    -- 手持种子右键栽种由 automedal 注入（无 deployplacer），注入满足时置位栽种标记；
+    -- 此时即使 GRIDALIGN_FARM 档位为关，也用默认点阵显示种植网格作为落点参考。
+    local farmmode = FarmMode()
+    local plantpt = GetPlantGridPoint()
+    if plantpt ~= nil and farmmode == GAU.FARM_OFF then
+        farmmode = GAU.FARM_3X3
+    end
+    local farmpt, farmseed = FarmFocus(self, farmmode)
+    if farmpt ~= nil then
+        UpdateFarm(self, farmmode, farmpt, farmseed)
+        HideDropGrid()
+        HideTileOutline()
+        return
+    end
+    HideFarmMarks()
+
+    -- 丢弃网格：仅当前左键动作是 DROP 且官方轴对齐网格未显示时显示，
+    -- 避免可建造/部署物品同时绘制两套网格。
     local show = false
-    if CONFIG.GRIDALIGN_ENABLED then
+    if CONFIG.GRIDALIGN_ENABLED and OptOn("GRIDALIGN_DROP") then
         local act = self.LMBaction and self.LMBaction.action
-        show = act == ACTIONS.BUILD or act == ACTIONS.DEPLOY or act == ACTIONS.DROP
-            or self.placer ~= nil or self.deployplacer ~= nil
+        show = act == ACTIONS.DROP and not IsOfficialGridVisible(self)
     end
     if show then
-        local o = GetTileOutline()
-        if o ~= nil and o:IsValid() then
-            o:Show()
-            local p = G.TheInput:GetWorldPosition()
-            local x, y, z = G.TheWorld.Map:GetTileCenterPoint(p.x, p.y, p.z)
-            o.Transform:SetPosition(x, y, z)
-            -- 透明度：每帧检查并应用（配置可能运行时被改写）
-            local alpha = EffectiveAlpha()
-            if alpha < 1.0 then
-                o.AnimState:SetMultColour(1, 1, 1, alpha)
-            end
-        end
-    elseif tile_outline ~= nil and tile_outline:IsValid() then
-        tile_outline:Hide()
+        -- 落点与第 5 节 DROP 吸附同源：世界/平台原点 + 顶点对齐
+        local p = G.TheInput:GetWorldPosition()
+        UpdateDropGrid(self, p.x, p.z)
+    else
+        HideDropGrid()
     end
+
+    -- 白色地皮方框：只在有建造/部署 placer 且没有锄地网格时显示
+    UpdateTileOutline(self)
 end
 
 -------------------------------------------------------------------------------
@@ -480,10 +870,24 @@ end
 -------------------------------------------------------------------------------
 MEC.RefreshGridAlign = function()
     BuildSnapActionSet()
+    -- 锄地档位可能在手持种子时切换；重跑当前 deployplacer 的 SetBuilder，
+    -- 及时开启或恢复种子专用的轴对齐与标记逻辑。
+    local player = G.ThePlayer
+    local pc = player ~= nil and player.components and player.components.playercontroller or nil
+    local deployplacer = pc ~= nil and pc.deployplacer or nil
+    local placer = deployplacer ~= nil and deployplacer.components
+        and deployplacer.components.placer or nil
+    if placer ~= nil and placer.invobject ~= nil and placer.invobject:HasTag("deployedfarmplant") then
+        placer:SetBuilder(player, placer.recipe, placer.invobject)
+    end
     -- 档位表是全局的：总开关关掉也必须撤掉自己那条，否则官方档位循环里还留着
     if OptOn("GRIDALIGN_GRID16") then
         InjectGrid16()
     else
         RemoveGrid16()
     end
+    -- 锄地档位改变（或总开关关掉）时清掉旧标记缓存：下一帧按新档位重建，
+    -- 避免切到「关」后残留旧贴片（总开关一关 FarmMode 返回 OFF，OnUpdate 自然隐藏）。
+    HideFarmMarks()
+    farm_shown_mode = nil
 end

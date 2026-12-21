@@ -1,5 +1,78 @@
 # Equipment Control 修改记录
 
+## 2026-11-23 — 风暴中护目镜与夏季帽子来回震荡修复
+
+### 现象
+
+启用勋章模组实测迷雾消除时顺带发现：时空风暴中若同时处于夏季过热，
+自动衣物会在「护目镜」和「隔热帽/眼球伞」之间来回互顶。
+
+### 原因
+
+旧守卫写成 `in_head and ItemUtil:IsGoggle(in_head)`，其中 `in_head` 来自
+`FindEquipped(IsHat)`（IsCloth + HEAD 槽）。护目镜未必被该分类命中，多装备槽时
+也可能不是第一个匹配项；一旦漏判，季节帽就会顶掉护目镜，随后
+`EquipStormGoggles()` 又把它换回来，形成震荡。进入风暴分支还把
+`EquipStormGoggles()` 放在雨具/季节衣物之前，放大了这一过程。
+
+### 修改
+
+`scripts/Auto/autocloth.lua`：
+
+| 位置 | 修改内容 |
+|------|---------|
+| 顶部分类闭包之后 | 新增 `IsStormGoggleEquipped()`：风暴中用 `InventoryUtil:HasEquipped(IsGoggle)` 直接按 goggles 标签判定，不依赖 IsHat 分类 |
+| `EquipRainGear` 头部雨帽守卫 | `not (IsInStorm and in_head and IsGoggle(in_head))` → `not IsStormGoggleEquipped()` |
+| `EquipInsulationClothing` 季节帽守卫 | 同上 |
+| `OnReevaluate` 的 storm 进入分支 | `EquipStormGoggles()` 从分支开头移到末尾，雨具/季节衣物先处理，最后再确保护目镜在头上 |
+
+### 验证
+
+- 待实机验证：时空风暴 + 夏季过热时，头部稳定保持护目镜，不再与隔热帽互顶；风暴结束后季节帽正常换回。
+
+---
+
+## 2026-11-23 — 勋章时空迷雾滤镜消除失效修复
+
+### 现象
+
+启用勋章模组（workshop-1909182187）后，HUD「滤镜消除 → 时空迷雾」开关默认开启，
+但进时空风暴时迷雾贴图仍会显示。
+
+### 原因
+
+两处叠加，任一都足以让功能完全无效：
+
+1. **Hook 从未注册**。旧代码在 `filterremover.lua` 的 modimport 阶段直接
+   `pcall(require, "widgets/medal_spacetimedustover")`。DST 是「先加当前 mod 的
+   scripts 路径、紧接着加载它的 modmain」，EC 早于勋章，此刻勋章路径还没进
+   `package.path`；`pcall` 静默吞错，`AddClassPostConstruct` 那行不执行。
+   日志里只有一串跨 mod 的 `[Mods] refused path ...`，没有 LUA ERROR。
+2. **机制不匹配**。即便注册成功，旧代码套的是 `OnUpdate` 每帧压制；而勋章的
+   `medal_spacetimedustover` 是没有 OnUpdate、也没 `StartUpdating()` 的纯 UIAnim，
+   显隐完全由 `Medal_SpacetimestormOver:ApplyLevels()` 边沿调用 `dust:Show()/Hide()`。
+
+上一轮记录里「启用勋章模组 → 仍可被压制」属于未实机验证的预期，实际不成立。
+
+### 修改
+
+`scripts/Auto/filterremover.lua`：
+
+| 位置 | 修改内容 |
+|------|---------|
+| 第五节末尾（原 579–584 行） | 删除 modimport 阶段的 `pcall(require, ...)` + `AddClassPostConstruct` |
+| 同位置（新增） | 改到 `AddGamePostInit` 后从 `package.loaded["widgets/medal_spacetimedustover"]` 取类；没启用勋章时表里无此 key，直接跳过，不再 require、不再报错 |
+| 同位置（新增） | 钩类的 `Show`/`Hide`：Show 后按 `FILTER_STATE.FILTER_SPACETIME_MIST` 收尾压制；Hide 记录游戏真实意图 |
+| 同位置（新增） | 压制用已有 `StealthHide`（只藏 entity、不改 `shown`），避免勋章因 `dust.shown` 被改写而重复 PushMix/PlaySound |
+| 同位置（新增） | `RegisterReplay("FILTER_SPACETIME_MIST", ...)`：UI toggle 时用 `StealthShow` 即时恢复/压制；弱键表记录实例；类上打 `_ec_mist_hooked` 标记防重复包裹 |
+
+### 验证
+
+- 待实机验证：启用勋章进时空迷雾，开关默认开时应无迷雾；拨关应立即恢复；拨开应再次消失。
+- 待实机验证：未启用勋章时进游戏不再因探测模块产生跨 mod refused path，其余滤镜正常。
+
+---
+
 ## 2026-10-26 — 巨石躲避移植 + 多语言拆分 + 滑条修复
 
 ### 巨石躲避（Boulder Dodger）

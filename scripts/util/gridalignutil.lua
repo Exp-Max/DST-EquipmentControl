@@ -125,4 +125,122 @@ function GridAlignUtil:CellsPerTileToIntervals(cells_per_tile)
     return cells_per_tile / GetTileScale()
 end
 
+-------------------------------------------------------------------------------
+-- 农田锄地网格（供 Auto/gridalign 的 TILL 吸附与地面标记复用）
+-- 档位互斥：0=关 / 1=2x2 / 2=3x3 / 3=4x4 / 4=六边形
+-- 全部坐标由 TILE_SCALE 推导，不写死魔数；六边形按官方 GetFarmTillSpacing()
+-- 自适应行列数（默认间距下每瓦片 10 坑），列奇偶错开半行，
+-- 瓦片行号奇偶再互补，跨地皮边界仍连续、不互相侵占。
+-------------------------------------------------------------------------------
+GridAlignUtil.FARM_OFF  = 0
+GridAlignUtil.FARM_2X2  = 1
+GridAlignUtil.FARM_3X3  = 2
+GridAlignUtil.FARM_4X4  = 3
+GridAlignUtil.FARM_HEX  = 4
+
+-- nxn 档位的实际格数：4x4 在默认间距下会被官方 CanTillSoilAtPoint 判定互相破坏，
+-- 故按官方 GetFarmTillSpacing() 收敛到最大可行值（默认 4/1.25=3.2 → 3）。
+function GridAlignUtil:EffectiveFarmN(mode)
+    if mode == self.FARM_2X2 then return 2 end
+    if mode == self.FARM_3X3 then return 3 end
+    if mode == self.FARM_4X4 then
+        local spacing_fn = GetFarmTillSpacing
+        local spacing = spacing_fn and spacing_fn() or nil
+        if spacing == nil or spacing <= 0 then return 4 end
+        return math.max(1, math.min(4, math.floor(GetTileScale() / spacing + 0.001)))
+    end
+    return nil
+end
+
+-- 六边形布局：d = 官方两坑最小间距，l = 瓦片边长。
+-- 行数 r 取「行距 >= d」的最大奇数行结构；列距 w 取满足斜向距离 >= d 的最大列数。
+-- 默认 d=1.25、l=4 时为 3/2 行交替 × 4 列 = 10 坑，与旧固定布局一致。
+local _hex_layouts = {}
+local function GetHexLayout(d, l)
+    local key = d .. ":" .. l
+    local cached = _hex_layouts[key]
+    if cached ~= nil then return cached end
+
+    local rows = math.max(2, math.floor((2 * l / d + 1) / 2))
+    local rowstep = 2 * l / (2 * rows - 1)
+    local cols = 1
+    for i = math.ceil(2 * l / d), 1, -1 do
+        local w = l / i
+        if w * w + rowstep * rowstep / 4 >= d * d then
+            cols = i
+            break
+        end
+    end
+    cached = { rows = rows, cols = cols, dx = l / cols, dz = rowstep }
+    _hex_layouts[key] = cached
+    return cached
+end
+
+-- 某块瓦片上的锄地点列表：{ {x=..., z=...}, ... }（世界坐标）
+-- 六边形的错位只由该瓦片自身的 tiley 奇偶决定，显示与吸附共用本函数，保证一致。
+function GridAlignUtil:FarmSpots(tilex, tiley, mode)
+    local w = TheWorld
+    if w == nil or w.Map == nil then return nil end
+    local cx, _, cz = w.Map:GetTileCenterPoint(tilex, tiley)
+    if cx == nil then return nil end
+
+    local ts = GetTileScale()
+    local result = {}
+
+    if mode == self.FARM_HEX then
+        -- 按官方锄地间距自适应；默认 d=1.25 => 3/2 行交替 × 4 列 = 10 坑。
+        -- 奇数行降为 rows-1 个坑并整体错开半个行距，tiley 奇偶再互补，
+        -- 保证跨瓦片边界的坑间距仍 >= 官方最小间距。
+        local d_fn = GetFarmTillSpacing
+        local d = d_fn and d_fn() or nil
+        if d == nil or d <= 0 then d = 1.25 end
+        local layout = GetHexLayout(d, ts)
+        local parity = tiley % 2
+        for col = 0, layout.cols - 1 do
+            local short = (col + parity) % 2 == 1
+            local rowcount = short and layout.rows - 1 or layout.rows
+            local zbase = cz + (short and layout.dz * 0.5 or 0)
+                - (layout.rows - 1) * layout.dz * 0.5
+            local x = cx + (col - (layout.cols - 1) * 0.5) * layout.dx
+            for j = 0, rowcount - 1 do
+                result[#result + 1] = { x = x, z = zbase + j * layout.dz }
+            end
+        end
+    else
+        local n = self:EffectiveFarmN(mode)
+        if n == nil then return nil end
+        local step = ts / n
+        for i = 0, n - 1 do
+            for j = 0, n - 1 do
+                result[#result + 1] = {
+                    x = cx + (i - (n - 1) / 2) * step,
+                    z = cz + (j - (n - 1) / 2) * step,
+                }
+            end
+        end
+    end
+
+    return result
+end
+
+-- 把任意落点吸附到「所在瓦片内」最近的一个锄地点（越界由地图坐标决定归属瓦片）。
+function GridAlignUtil:FarmSpot(x, z, mode)
+    local w = TheWorld
+    if w == nil or w.Map == nil then return x, z end
+    local tilex, tiley = w.Map:GetTileCoordsAtPoint(x, 0, z)
+    local spots = self:FarmSpots(tilex, tiley, mode)
+    if spots == nil or #spots == 0 then return x, z end
+
+    local best, bestd = nil, nil
+    for _, s in ipairs(spots) do
+        local dx, dz = x - s.x, z - s.z
+        local d = dx * dx + dz * dz
+        if bestd == nil or d < bestd then
+            bestd, best = d, s
+        end
+    end
+    if best == nil then return x, z end
+    return best.x, best.z
+end
+
 return GridAlignUtil

@@ -255,6 +255,12 @@ fns.OnShieldDirty = function(inst, data)
     fns.FireEventCallbacks(PlayerUtil, "shielddelta", data, inst)
 end
 
+-- 沃拓克斯灵魂回响跳数：player_classified.lua:477-480 把 netvar 变化推到玩家实体，
+-- data = { current = freesoulhops:value() }；官方客户端 wortox.lua:716-719 也监听同一事件。
+fns.OnFreeSoulhopsChanged = function(inst, data)
+    fns.FireEventCallbacks(PlayerUtil, "freesoulhopschanged", data, inst)
+end
+
 -- stormlevel / miasmalevel：分别追踪沙尘暴/时空风暴和暗影瘴气
 fns._storm_state = false
 fns.OnStormLevelChanged = function(inst, data)
@@ -331,6 +337,7 @@ fns.RegisterPlayerEvents = function(player)
     player:ListenForEvent("werenessdelta", fns.OnWerenessDelta)
     player:ListenForEvent("mightinessdelta", fns.OnMightinessDelta)
     player:ListenForEvent("inspirationdelta", fns.OnInspirationDelta)
+    player:ListenForEvent("freesoulhopschanged", fns.OnFreeSoulhopsChanged)
     player:ListenForEvent("stormlevel", fns.OnStormLevelChanged)
     player:ListenForEvent("miasmalevel", fns.OnMiasmaChanged)
     player:ListenForEvent("clientpethealthdirty", fns.OnClientPetHealthDirty)
@@ -373,6 +380,7 @@ fns.UnregisterPlayerEvents = function(player)
     player:RemoveEventCallback("werenessdelta", fns.OnWerenessDelta)
     player:RemoveEventCallback("mightinessdelta", fns.OnMightinessDelta)
     player:RemoveEventCallback("inspirationdelta", fns.OnInspirationDelta)
+    player:RemoveEventCallback("freesoulhopschanged", fns.OnFreeSoulhopsChanged)
     player:RemoveEventCallback("stormlevel", fns.OnStormLevelChanged)
     player:RemoveEventCallback("miasmalevel", fns.OnMiasmaChanged)
     player:RemoveEventCallback("clientpethealthdirty", fns.OnClientPetHealthDirty)
@@ -490,6 +498,17 @@ fns.GetInspiration = function(inst)
         return inst.player_classified.currentinspiration:value() * 0.01
     end
     return 0
+end
+
+-- 参考 player_classified.lua:1407-1409 的 freesoulhops netvar；
+-- 官方客户端 wortox.lua:653-655 把它镜像到 inst._freesoulhop_counter。
+-- 以 classified 为准，只有 netvar 不存在才回退镜像值，避免镜像残留导致误判。
+fns.GetSoulEchoHops = function(inst)
+    local classified = inst.player_classified
+    if classified ~= nil and classified.freesoulhops ~= nil then
+        return classified.freesoulhops:value()
+    end
+    return inst._freesoulhop_counter or 0
 end
 
 -- 参考 wx78.lua (WX-78 护盾，仅 WX-78 有 wx78_classified)
@@ -913,11 +932,12 @@ end
 
 function PlayerUtil:TryInit()
     if self.initialized then
-        if not ThePlayer or ThePlayer.prefab ~= self.character_prefab then
-            self:Reset()
-        else
+        -- 按实体身份判断绑定：同 prefab 但换了实体（换角色/重载）也必须重绑，
+        -- 否则 _bound_player 与缓存仍指向旧实体。
+        if ThePlayer and self._bound_player == ThePlayer then
             return true
         end
+        self:Reset()
     end
     if not ThePlayer or not ThePlayer.prefab then
         return false
@@ -928,7 +948,7 @@ end
 
 function PlayerUtil:Init(player)
     if not player then return end
-    if self.initialized and self.character_prefab == player.prefab then
+    if self.initialized and self._bound_player == player then
         return
     end
     self:_DoInit(player)
@@ -1263,6 +1283,16 @@ function PlayerUtil:GetMaxShield()
     return fns.Query(fns.GetMaxShield, 0)
 end
 
+-- 沃拓克斯灵魂回响剩余跳次数；非沃拓克斯/无 netvar 时返回 0。
+function PlayerUtil:GetSoulEchoHops()
+    return fns.Query(fns.GetSoulEchoHops, 0)
+end
+
+-- 是否处于灵魂回响窗口（官方 freesoulhops netvar > 0）。
+function PlayerUtil:IsSoulEchoActive()
+    return self:GetSoulEchoHops() > 0
+end
+
 function PlayerUtil:HasPet()
     return fns.Query(fns.HasPet, false)
 end
@@ -1517,6 +1547,11 @@ end
 --- 玩家实体的标签查询（只用于玩家实体；物品标签走 ItemUtil:HasTag）
 function PlayerUtil:HasTag(player, tag)
     return player ~= nil and player:HasTag(tag)
+end
+
+-- plantkin 是官方允许直接部署农作物种子的角色能力标签。
+function PlayerUtil:CanPlantSeeds(player)
+    return self:HasTag(player, "plantkin")
 end
 
 function PlayerUtil:GetInherentTags()

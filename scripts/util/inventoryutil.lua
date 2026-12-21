@@ -592,14 +592,17 @@ function InventoryUtil:GetMaxSize(ent)
     return maxsize
 end
 
--- 读取物品展示用 atlas / image（实体或 replica 均可；无 inventoryitem 返回 nil）
+-- 读取物品展示用 atlas / image（实体或 replica 均可；无 item / 无 inventoryitem 返回 nil）
+-- 估算来源（附近关闭容器）没有实体 item，调用方可能传入 nil，这里直接兜底避免索引崩溃
 function InventoryUtil:GetAtlas(item)
+    if item == nil then return nil end
     local invitem = (item.replica ~= nil and item.replica.inventoryitem)
         or (item.components ~= nil and item.components.inventoryitem)
     return invitem ~= nil and invitem:GetAtlas() or nil
 end
 
 function InventoryUtil:GetImage(item)
+    if item == nil then return nil end
     local invitem = (item.replica ~= nil and item.replica.inventoryitem)
         or (item.components ~= nil and item.components.inventoryitem)
     return invitem ~= nil and invitem:GetImage() or nil

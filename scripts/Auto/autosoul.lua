@@ -25,6 +25,7 @@
 local InventoryUtil = require "util/inventoryutil"
 local ItemUtil = require "util/itemutil"
 local Say = require "util/say"
+local ActionUtil = require "util/actionutil"
 
 -- =============================================
 -- 核心判定
@@ -62,9 +63,160 @@ end
 
 local function GetSoulCount(player)
     if not player then return 0 end
-    -- 官方 Has 返回 (是否足够, 实际数量)；amount=0 时取第二返回值
+    -- Has 返回 (是否足够, 实际数量)；amount=0 时取第二返回值。
     local _, count = InventoryUtil:Has("wortox_soul", 0, false)
     return count or 0
+end
+
+-- 能否灵魂跳跃，两类能力分开判：
+--   ① 沃拓克斯(soulstealer)：跳消耗灵魂 → 必须有灵魂；
+--   ② 噬魂勋章(medal_blinker)：跳消耗勋章耐久 → 不看灵魂，只要勋章"扫得到"
+--      （物品栏/融合箱可被 FindMedal 命中即可达；预切由 BLINK 规则负责）。
+-- 与勋章模组 medal_hook.lua:998-1003 的判定对齐：耐久或灵魂二选一。
+local function CanSoulJump(player)
+    if PlayerUtil:HasTag(player, "soulstealer") then
+        return GetSoulCount(player) > 0
+    end
+    local api = MOD_EQUIPMENT_CONTROL.automedal_api
+    if api and api.FindMedal and api.GetMedalsByPlayerTag then
+        local prefabs = api.GetMedalsByPlayerTag("medal_blinker")
+        return prefabs ~= nil and api.FindMedal(prefabs) ~= nil
+    end
+    return false
+end
+
+-- =============================================
+-- 月相亲和护盾提示（沃拓克斯）
+-- 官方 ShouldResistFn 要求：月相亲和 + 亮茄装备 + finishportalhoptask 非空 + 至少 1 魂。
+-- 后两项在客户端只能用 freesoulhops netvar 近似；这里只做本地视觉提示，
+-- 不参与服务端伤害判定。
+-- =============================================
+
+-- 本体 fx.lua:3781-3784 的 elixir_player_forcefield / 目标模组 bubble 样式：
+-- bank/build = abigail_shield，anim = player_shield，第 8 帧定格即贴身球形罩。
+local SHIELD_BANK = "abigail_shield"
+local SHIELD_ANIM = "player_shield"
+local SHIELD_FRAME = 8
+local SHIELD_TINT = { 0.62, 0.52, 0.95 }
+local SHIELD_ADD = { 0.04, 0.05, 0.09 }
+local SHIELD_ALPHA = 0.45
+local SHIELD_LIGHT_OVERRIDE = 0.1
+local SHIELD_SCALE = 1.0
+local SHIELD_FADE_IN = 0.15
+local SHIELD_FADE_OUT = 0.20
+
+local lunar_shield_fx = nil
+local lunar_shield_task = nil
+local lunar_shield_alpha = 0
+local lunar_shield_target = 0
+
+local function HasLunarGear()
+    local body = InventoryUtil:GetEquippedItem(EQUIPSLOTS.BODY)
+    local head = InventoryUtil:GetEquippedItem(EQUIPSLOTS.HEAD)
+    return (body ~= nil and body.prefab == "armor_lunarplant")
+        or (head ~= nil and head.prefab == "lunarplanthat")
+end
+
+local function IsLunarShieldReady(player)
+    if player == nil or not player:IsValid() or PlayerUtil:HasTag(player, "playerghost") then
+        return false
+    end
+    if not PlayerUtil:IsSoulEchoActive() then return false end
+    if not SkillTreeUtil:IsSkillActivated("wortox_allegiance_lunar") then return false end
+    if not HasLunarGear() then return false end
+    return GetSoulCount(player) > 0
+end
+
+local function SetLunarShieldAlpha(alpha)
+    if lunar_shield_fx and lunar_shield_fx:IsValid() then
+        local anim = lunar_shield_fx.AnimState
+        anim:SetMultColour(SHIELD_TINT[1], SHIELD_TINT[2], SHIELD_TINT[3], alpha)
+        anim:SetAddColour(SHIELD_ADD[1] * alpha, SHIELD_ADD[2] * alpha, SHIELD_ADD[3] * alpha, 0)
+    end
+end
+
+local function StopLunarShieldTask()
+    if lunar_shield_task then
+        lunar_shield_task:Cancel()
+        lunar_shield_task = nil
+    end
+end
+
+local function RemoveLunarShield()
+    StopLunarShieldTask()
+    if lunar_shield_fx and lunar_shield_fx:IsValid() then
+        lunar_shield_fx:Remove()
+    end
+    lunar_shield_fx = nil
+    lunar_shield_alpha = 0
+    lunar_shield_target = 0
+end
+
+local function CreateLunarShield(player)
+    local fx = CreateEntity()
+    fx:AddTag("FX")
+    fx:AddTag("NOCLICK")
+    fx.entity:SetCanSleep(false)
+    fx.persists = false
+    fx.entity:AddTransform()
+    fx.entity:AddAnimState()
+    fx.entity:SetParent(player.entity)
+    fx.Transform:SetPosition(0, 0, 0)
+    fx.Transform:SetScale(SHIELD_SCALE, SHIELD_SCALE, SHIELD_SCALE)
+
+    local anim = fx.AnimState
+    anim:SetBank(SHIELD_BANK)
+    anim:SetBuild(SHIELD_BANK)
+    anim:PlayAnimation(SHIELD_ANIM)
+    anim:SetFrame(SHIELD_FRAME)
+    anim:Pause()
+    anim:SetFinalOffset(1)
+    anim:SetLightOverride(SHIELD_LIGHT_OVERRIDE)
+
+    lunar_shield_fx = fx
+    lunar_shield_alpha = 0
+    lunar_shield_target = 0
+    SetLunarShieldAlpha(0)
+end
+
+local function FadeLunarShield(player, target, duration, remove_after)
+    StopLunarShieldTask()
+    lunar_shield_target = target
+    local start = lunar_shield_alpha
+    local elapsed = 0
+    local task
+    task = player:DoPeriodicTask(FRAMES, function()
+        lunar_shield_task = nil
+        if not player:IsValid() or not lunar_shield_fx or not lunar_shield_fx:IsValid() then
+            RemoveLunarShield()
+            return
+        end
+        elapsed = elapsed + FRAMES
+        local t = math.min(1, elapsed / duration)
+        lunar_shield_alpha = start + (target - start) * t
+        SetLunarShieldAlpha(lunar_shield_alpha)
+        if t >= 1 then
+            task:Cancel()
+            if remove_after then RemoveLunarShield() end
+        end
+    end)
+    lunar_shield_task = task
+end
+
+local function RefreshLunarShield(player)
+    if player ~= ThePlayer then return end
+    local ready = IsLunarShieldReady(player)
+    if ready then
+        if lunar_shield_fx == nil or not lunar_shield_fx:IsValid() then
+            CreateLunarShield(player)
+        end
+        if lunar_shield_target ~= SHIELD_ALPHA then
+            FadeLunarShield(player, SHIELD_ALPHA, SHIELD_FADE_IN, false)
+        end
+    elseif lunar_shield_fx ~= nil and lunar_shield_fx:IsValid()
+        and lunar_shield_target ~= 0 then
+        FadeLunarShield(player, 0, SHIELD_FADE_OUT, true)
+    end
 end
 
 local function GetJarCount(player)
@@ -583,7 +735,7 @@ local function InitSoulstealerFeatures(player)
                 HideAllReticules(player)
                 return
             end
-            if GetSoulCount(player) > 0
+            if CanSoulJump(player)
                 and not TheInput:GetHUDEntityUnderMouse()
                 and not (player.HUD and player.HUD:HasInputFocus()) then
                 UpdateLeapReticules(player)
@@ -593,29 +745,30 @@ local function InitSoulstealerFeatures(player)
         end)
 
         -- 修饰键按下 → 锁定当前最近 epic 目标，松开 → 解锁
-        TheInput:AddKeyDownHandler(LEAP_MODIFIER_KEY, function()
-            if GetSoulCount(player) > 0 and not player._ec_autosoul_epic_locked then
-                local epic = FindEpicTarget(player, LEAP_CONFIG.MAX_LEAP_DISTANCE)
-                if epic then
-                    player._ec_autosoul_epic_locked = epic
+        ActionUtil:RegisterInputHandler(player, "key", LEAP_MODIFIER_KEY, 0, function(key, down)
+            if down then
+                if CanSoulJump(player) and not player._ec_autosoul_epic_locked then
+                    local epic = FindEpicTarget(player, LEAP_CONFIG.MAX_LEAP_DISTANCE)
+                    if epic then
+                        player._ec_autosoul_epic_locked = epic
+                    end
                 end
+            else
+                player._ec_autosoul_epic_locked = nil
             end
-        end)
-        TheInput:AddKeyUpHandler(LEAP_MODIFIER_KEY, function()
-            player._ec_autosoul_epic_locked = nil
         end)
 
-        TheInput:AddMouseButtonHandler(function(button, down, x, y)
-            if not down then return false end
-            if button == MOUSEBUTTON_MIDDLE and GetSoulCount(player) > 0
-                and not TheInput:GetHUDEntityUnderMouse() then
-                local use_epic = TheInput:IsKeyDown(LEAP_MODIFIER_KEY)
-                ExecuteLeap(player, use_epic)
-                if auto_fix_jar then FixNosouljarSouls(player) end
-                return true
-            end
-            return false
-        end)
+        -- 中键跳跃改走 actionutil 通道 I 的 mousebutton 源，与中键收纳共用分发层
+        ActionUtil:RegisterInputHandler(player, "mousebutton", MOUSEBUTTON_MIDDLE, 0,
+            function(button, down, x, y)
+                if not down then return end
+                if button == MOUSEBUTTON_MIDDLE and CanSoulJump(player)
+                    and not TheInput:GetHUDEntityUnderMouse() then
+                    local use_epic = TheInput:IsKeyDown(LEAP_MODIFIER_KEY)
+                    ExecuteLeap(player, use_epic)
+                    if auto_fix_jar then FixNosouljarSouls(player) end
+                end
+            end)
 
         player:ListenForEvent("onremove", function()
             if player._ec_autosoul_leap_task then
@@ -635,10 +788,11 @@ local function InitSoulstealerFeatures(player)
         end
     end)
 
-    -- 技能激活/停用时重建治疗圈。
+    -- 技能激活/停用时重建治疗圈，并刷新月相护盾提示。
     -- 保留玩家实体事件：SkillTreeUtil 的回调列表在换人 Reset 时清空且依赖 TryInit，
     -- 监听实体事件不依赖工具初始化状态。
     local function OnSkillChanged()
+        RefreshLunarShield(player)
         if is_range_visible then
             if healing_indicator then healing_indicator:Remove() end
             healing_indicator = nil
@@ -648,8 +802,22 @@ local function InitSoulstealerFeatures(player)
     player:ListenForEvent("onactivateskill_client", OnSkillChanged)
     player:ListenForEvent("ondeactivateskill_client", OnSkillChanged)
 
+    -- 月相护盾提示：Echo 跳数走 PlayerUtil 事件，装备/灵魂/生死走玩家实体事件。
+    PlayerUtil:On("freesoulhopschanged", function() RefreshLunarShield(player) end)
+    local function RefreshShield()
+        RefreshLunarShield(player)
+    end
+    player:ListenForEvent("equip", RefreshShield)
+    player:ListenForEvent("unequip", RefreshShield)
+    player:ListenForEvent("itemget", RefreshShield)
+    player:ListenForEvent("itemlose", RefreshShield)
+    player:ListenForEvent("ms_becameghost", RefreshShield)
+    player:ListenForEvent("ms_respawnedfromghost", RefreshShield)
+    RefreshLunarShield(player)
+
     -- 清理
     player:ListenForEvent("onremove", function()
+        RemoveLunarShield()
         if auto_store_task then auto_store_task:Cancel(); auto_store_task = nil end
         if auto_fix_task then auto_fix_task:Cancel(); auto_fix_task = nil end
         auto_fix_jar = false
@@ -660,26 +828,13 @@ end
 
 -- 初始化走 EC 的 AutoInits：modmain.lua 在 OnPlayerActivated 里调用，那时 ThePlayer 已赋值。
 -- 原 AddPlayerPostInit + DoTaskInTime(0) 常早于 ThePlayer 赋值，整个模块会静默不初始化。
+-- 无条件启动 task：能力判定（CanSoulJump）每帧在 task 内做，勋章/灵魂晚获得也自动生效，
+-- 不再依赖 soulstealer 标签门槛或 equip 事件——避免"勋章在背包可达但未装备"时错过初始化。
 local function Init()
     local player = ThePlayer
-    if player == nil then return end
-
-    if not player._ec_autosoul_equip_hooked then
-        player._ec_autosoul_equip_hooked = true
-        -- 灵魂能力可能来自装备勋章，晚于进世界才获得
-        player:ListenForEvent("equip", function(inst, data)
-            if player == ThePlayer and not player._ec_autosoul_init
-                and PlayerUtil:HasTag(player, "soulstealer") then
-                player._ec_autosoul_init = true
-                InitSoulstealerFeatures(player)
-            end
-        end)
-    end
-
-    if not player._ec_autosoul_init and PlayerUtil:HasTag(player, "soulstealer") then
-        player._ec_autosoul_init = true
-        InitSoulstealerFeatures(player)
-    end
+    if player == nil or player._ec_autosoul_init then return end
+    player._ec_autosoul_init = true
+    InitSoulstealerFeatures(player)
 end
 table.insert(MOD_EQUIPMENT_CONTROL.AutoInits, Init)
 

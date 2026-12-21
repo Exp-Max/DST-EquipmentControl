@@ -37,7 +37,7 @@ local MOD_EQUIPMENT_CONTROL                = {}
 -- 动态配置层：必须在下面任何 Auto/* 之前加载（它们顶层就会读 CONFIG）。
 -- 挂载 MOD_EQUIPMENT_CONTROL.CONFIG；AUTO_EQUIP 改为转发到 CONFIG 的代理表
 -- （「每个分类独立的自动装备开关」，物品栏按钮条中键切换），默认值见 util/config.lua。
--- 改配置只写内存，退出世界时由下面的 playerdeactivated 统一落盘一次。
+-- 保存由 Config:Set 统一负责（变更时即时落盘一次），下方 playerdeactivated 仅作兜底。
 local Config = require("util/config")
 GLOBAL.PlayerUtil = require("util/playerutil")
 
@@ -74,61 +74,19 @@ package.loaded["util/showmeutil"] = ShowMeUtil
 require("categories")
 local WorldUtil = require("util/worldutil")
 
--- 防御：部分 mod 以 nil modname 调用 AddComponentAction（env.modname 在其环境下为 nil），
--- 会生成 MOD_ACTION_COMPONENT_IDS[nil] / MOD_COMPONENT_ACTIONS[nil] / MOD_ACTION_COMPONENT_NAMES[nil]
--- 等损坏条目。官方 RegisterComponentActions / UnregisterComponentActions 遍历到 nil key 时索引
--- self.actionreplica.modactioncomponents[nil] 崩溃（attempt to index field '?'）。
--- 这些条目本身无法工作（无 modname 可关联），清掉即可避免崩溃。
-local function SanitizeModActions()
-    for _, t in ipairs({ MOD_ACTION_COMPONENT_IDS, MOD_COMPONENT_ACTIONS, MOD_ACTION_COMPONENT_NAMES }) do
-        if t ~= nil then
-            t[nil] = nil
-        end
-    end
-end
-
--- 防御：客户端 mod 的 modname 不在 ModManager:GetServerModsNames() 列表里，官方只在服务端 mod
--- 名下预建 actionreplica.modactioncomponents 条目（entityscript.lua）。客户端 mod 注册组件动作时
--- 该条目缺失，官方 :set 会崩溃。这里按官方同样方式补建缺失的 net 条目。
-local function EnsureModActionReplica(inst, name)
-    if inst.actionreplica == nil or type(inst.actionreplica.modactioncomponents) ~= "table" then
-        return
-    end
-    if type(MOD_ACTION_COMPONENT_IDS) ~= "table" then
-        return
-    end
-    for modname, idmap in pairs(MOD_ACTION_COMPONENT_IDS) do
-        if modname ~= nil
-            and type(idmap) == "table" and idmap[name] ~= nil
-            and inst.actionreplica.modactioncomponents[modname] == nil then
-            inst.actionreplica.modactioncomponents[modname] =
-                net_smallbytearray(inst.GUID, "modactioncomponents"..modname, "modactioncomponentsdirty"..modname)
-        end
-    end
-end
-
 local function EntityScriptPostConstruct(self)
     local OldRegisterComponentActions = self.RegisterComponentActions
     local OldUnregisterComponentActions = self.UnregisterComponentActions
 
     function self:RegisterComponentActions(...)
-        if type(self) ~= "table" or self.GUID == nil then
-            return
-        end
         if MOD_EQUIPMENT_CONTROL.SPAWNING then
             return
         end
-        SanitizeModActions()
-        EnsureModActionReplica(self, (...))
         OldRegisterComponentActions(self, ...)
     end
 
     function self:UnregisterComponentActions(name, ...)
-        if type(self) ~= "table" or self.GUID == nil then
-            return
-        end
         if not MOD_EQUIPMENT_CONTROL.SPAWNING or (self.modactioncomponents and self.modactioncomponents[name]) then
-            SanitizeModActions()
             OldUnregisterComponentActions(self, name, ...)
         end
     end
@@ -160,7 +118,9 @@ do
         if self._ec_confighud ~= nil then return end
 
         local anchor = self.right_root or self   -- right_root 不存在（极老版本）时退回 controls 自身
-        self._ec_confighud = anchor:AddChild(ConfigHUD(self.owner, false, "right"))
+        local hud = anchor:AddChild(ConfigHUD(self.owner, false, "right"))
+        hud:MoveToFront()  -- 构造期 self 无 parent，移到 AddChild 后：收起态把手压在同级 HUD 之上
+        self._ec_confighud = hud
     end)
 end
 
@@ -239,9 +199,9 @@ local function OnPlayerActivated(_, player)
     -- 排序组件默认挂载：功能开关入口统一收归 confighud，不再受 modinfo 门控
     player:AddComponent("sorter")
 
-    if MOD_EQUIPMENT_CONTROL.CONFIG.HEALTHBAR_ENABLED then
-        player:AddComponent("damagetracker")
-    end
+    -- 血条检测组件常驻：总开关由 damagetracker 内逐帧读取 CONFIG.HEALTHBAR_ENABLED，
+    -- 这样「进世界时关闭、游戏内再开启」也能立即生效（原先按初始值决定是否挂载，关→开补不上）。
+    player:AddComponent("damagetracker")
 
     -- Auto 延迟初始化
     for _, init in ipairs(MOD_EQUIPMENT_CONTROL.AutoInits) do
@@ -259,8 +219,8 @@ end
 
 AddPrefabPostInit("world", function(inst) WorldUtil:OnPlayerActivated(OnPlayerActivated) end)
 
--- 配置落盘：玩家停用（退出世界 / 断开连接 / 洞穴迁移）时统一写一次文件。
--- 改配置不频繁，全程只在内存里改，到这里才落盘（不防抖、不每次写盘）。
+-- 配置落盘兜底：玩家停用（退出世界 / 断开连接 / 洞穴迁移）时检查未落盘改动。
+-- 常规变更已由 Config:Set 即时保存，这里只在确实遗留 dirty 时才写（异常退出兜底）。
 PlayerUtil:OnDeactivated(function()
     Config:Save()
 end)

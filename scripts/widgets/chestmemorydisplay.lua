@@ -8,6 +8,7 @@ local CONFIG = MOD_EQUIPMENT_CONTROL.CONFIG
 local InventoryUtil = require "util/inventoryutil"
 local WorldUtil = require "util/worldutil"
 local CameraUtil = require "util/camerautil"
+local ActionUtil = require "util/actionutil"
 
 -- 官方 ui.xml：crafting_inventory_arrow_*_idle 的 UV 为 0.0308，
 -- 原 arrow2_*_down 为 0.0483；0.95 ≈ 原 0.6 的同屏尺寸（含点击热区）。
@@ -150,12 +151,10 @@ local ChestMemoryDisplay = Class(Widget, function(self, owner, module_state)
     self.onitemchangefn = function()
         self:ScheduleOpenContainerRefresh()
     end
-    self.onmouseoverfn = function()
-        self.ms.highlightedchest = owner
-        self:HandleWidgetDisplay()
-    end
-    self.onmouseoutfn  = function()
-        if self.ms.highlightedchest == owner then
+    self.onmousehoverfn = function(_, hovering)
+        if hovering then
+            self.ms.highlightedchest = owner
+        elseif self.ms.highlightedchest == owner then
             self.ms.highlightedchest = nil
         end
         self:HandleWidgetDisplay()
@@ -164,8 +163,7 @@ local ChestMemoryDisplay = Class(Widget, function(self, owner, module_state)
     owner:ListenForEvent("refresh", self.onrefreshfn)
     owner:ListenForEvent("itemget", self.onitemchangefn)
     owner:ListenForEvent("itemlose", self.onitemchangefn)
-    owner:ListenForEvent("mouseover", self.onmouseoverfn)
-    owner:ListenForEvent("mouseout", self.onmouseoutfn)
+    ActionUtil:RegisterHoverHandler(owner, 0, self.onmousehoverfn)
 
     self:Hide()
     if self.ms.openedchest == self.owner then
@@ -540,8 +538,7 @@ function ChestMemoryDisplay:DoRemove(callcomponent)
             owner:RemoveEventCallback("refresh", self.onrefreshfn)
             owner:RemoveEventCallback("itemget", self.onitemchangefn)
             owner:RemoveEventCallback("itemlose", self.onitemchangefn)
-            owner:RemoveEventCallback("mouseover", self.onmouseoverfn)
-            owner:RemoveEventCallback("mouseout", self.onmouseoutfn)
+            ActionUtil:UnregisterHoverHandler(owner, self.onmousehoverfn)
         else
             self:UpdateSavedData()
         end

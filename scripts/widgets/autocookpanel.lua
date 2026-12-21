@@ -41,27 +41,50 @@ local DETAILS_W, DETAILS_H = 350, 500
 -- 详情区 X 运行时按官方 grid_w/2 + 30 计算，不写死常量
 
 local FILTER_ALL = "ALL"
+local FILTER_OTHER = "OTHER"
+local FILTER_SIDEEFFECTS = "SIDEEFFECTS"
+local FILTER_INCOMPLETE = "INCOMPLETE"
+
+-- 对齐官方 cookbookpage_crockpot.lua:652 的筛选条件与顺序
+local FOODTYPE_OPTIONS = {
+    { text = STRINGS.UI.COOKBOOK.FILTER_ALL,          data = FILTER_ALL },
+    { text = STRINGS.UI.COOKBOOK.FILTER_MEAT,         data = FOODTYPE.MEAT },
+    { text = STRINGS.UI.COOKBOOK.FILTER_VEGGIE,       data = FOODTYPE.VEGGIE },
+    { text = STRINGS.UI.COOKBOOK.FILTER_OTHER,        data = FILTER_OTHER },
+    { text = STRINGS.UI.COOKBOOK.FILTER_SIDE_EFFECTS, data = FILTER_SIDEEFFECTS },
+    { text = STRINGS.UI.COOKBOOK.FILTER_INCOMPLETE,   data = FILTER_INCOMPLETE },
+}
 
 local function GetRecipeIcon(recipe)
+    -- 调味模式用身上实体已解析的 atlas/image（与调味粉一致）
+    if recipe.atlas ~= nil and recipe.image ~= nil then
+        return recipe.atlas, recipe.image
+    end
+
     local recipe_def = recipe.recipe_def or {}
-    local tex = recipe_def.cookbook_tex or (recipe.prefab .. ".tex")
-    local atlas = recipe_def.cookbook_atlas or GetInventoryItemAtlas(tex, true)
+    -- cookbook_atlas / cookbook_tex 必须成对且图集确实含该图，否则 mod 配方
+    -- 只有 cookbook_atlas 时会把基础料理名拼进去，导致 resolvefilepath assert
+    local atlas, tex = recipe_def.cookbook_atlas, recipe_def.cookbook_tex
+    if atlas == nil or tex == nil or not TheSim:AtlasContains(atlas, tex) then
+        tex = recipe.prefab .. ".tex"
+        atlas = GetInventoryItemAtlas(tex, true) or GetInventoryItemAtlas(tex)
+        if atlas ~= nil and not TheSim:AtlasContains(atlas, tex) then
+            atlas = nil
+        end
+    end
     if atlas == nil then
         return COOKBOOK_ATLAS, "cookbook_missing.tex"
     end
     return atlas, tex
 end
 
-local function GetFoodTypeName(foodtype)
-    return (STRINGS.UI.FOOD_TYPES ~= nil and STRINGS.UI.FOOD_TYPES[foodtype]) or tostring(foodtype)
-end
-
-local function GetCookingTimeString(cooktime)
-    return cooktime == nil and "未知"
-        or cooktime < 1.0 and "很短"
-        or cooktime < 2.0 and "一般"
-        or cooktime < 2.5 and "较长"
-        or "很长"
+local function GetOptionHint(options, data)
+    for _, option in ipairs(options) do
+        if option.data == data then
+            return option.text
+        end
+    end
+    return tostring(data)
 end
 
 local function AddDetailsLine(root, x, y, scale, tex)
@@ -69,6 +92,17 @@ local function AddDetailsLine(root, x, y, scale, tex)
     line:SetScale(scale, scale)
     line:SetPosition(x, y)
     return line
+end
+
+-- 详情区滚动网格只保留滚轮滚动，隐藏右侧滚动条。
+-- 注意：TrueScrollList:OnControl 里用 scroll_bar:IsVisible() 判断能否滚轮，
+-- scroll_bar 本身是隐形点击热区，所以只能隐藏可见的视觉元素，
+-- 不能隐藏整个 scroll_bar_container，否则滚轮会被一起禁用。
+local function HideScrollBar(grid)
+    if grid.up_button then grid.up_button:Hide() end
+    if grid.down_button then grid.down_button:Hide() end
+    if grid.scroll_bar_line then grid.scroll_bar_line:Hide() end
+    if grid.position_marker then grid.position_marker:Hide() end
 end
 
 local AutocookPanel = Class(Widget, function(self, owner)
@@ -88,13 +122,18 @@ local AutocookPanel = Class(Widget, function(self, owner)
     self.foodtype_filter = FILTER_ALL
     self.sort_mode       = "default"
     self._suppress_change = false
+    self.spice_mode      = false   -- 调味模式：网格显示已有料理，详情下部显示调味粉
+    self.spices          = {}
 
+    self.on_spice           = nil       -- function(panel, food_prefab, spice_prefab) end
     self.on_fill            = nil       -- function(panel, recipe) end
+    self.on_cook_combo      = nil       -- function(panel, index) end，左键按当前配方直接烹饪
     self.on_switch_combo    = nil       -- function(panel, index) end
     self.on_update          = nil       -- function(dt) end，供数据层分帧推进
     self.on_retrieve        = nil       -- function(panel, prefab) end，预览食材图标右键取物
     self.pot_candidates     = nil       -- 通道 2：当前锅反向候选，用于标记食谱网格
     self.preview_combos     = nil       -- { {prefab,...}, ... } 所有可行组合
+    self.ingredient_icons   = {}        -- prefab -> { atlas, image }，数据层从身上实体解析
     self.preview_index      = 1         -- 当前展示组合索引
 
     self:SetHAnchor(ANCHOR_MIDDLE)
@@ -128,6 +167,20 @@ local AutocookPanel = Class(Widget, function(self, owner)
                 return true
             end
         end
+        if button == MOUSEBUTTON_LEFT and down then
+            local combo_index = self.on_cook_combo ~= nil and self:_FindFocusedCookCombo() or nil
+            if combo_index ~= nil then
+                self.on_cook_combo(self, combo_index)
+                return true
+            end
+            if self.on_spice ~= nil then
+                local spice_prefab = self:_FindFocusedSpice()
+                if spice_prefab ~= nil and self.selected ~= nil then
+                    self.on_spice(self, self.selected.prefab, spice_prefab)
+                    return true
+                end
+            end
+        end
         Widget.OnMouseButton(root, button, down, x, y)
         return true
     end
@@ -157,7 +210,7 @@ function AutocookPanel:CreateGrid()
     line:SetScale(boarder_scale, -boarder_scale)
     line:SetPosition(-3, -grid_h / 2)
 
-    -- 排序 / 种类两个 Spinner，位置同官方 CreateRecipeBook:109
+    -- 排序 / 种类竖向双行，位置同官方 CreateRecipeBook:109
     self.spinner_root = self.gridroot:AddChild(self:BuildSpinners())
     self.spinner_root:SetPosition(0, grid_h / 2 + 5)
 end
@@ -170,7 +223,7 @@ function AutocookPanel:BuildSpinners()
     local height = 25
     local spacing = 5
 
-    local function MakeSpinner(labeltext, options, initial_data, onchanged)
+    local function MakeSpinner(labeltext, options, initial_data, onchanged, hint_for)
         local total_width = width_label + width_spinner + spacing
         local wdg = Widget("labelspinner")
 
@@ -186,8 +239,12 @@ function AutocookPanel:BuildSpinners()
             nil, COOKBOOK_ATLAS, nil, true))
         spinner:SetTextColour(UICOLOURS.BROWN_DARK)
         spinner:SetPosition((total_width / 2) - (width_spinner / 2), 0)
-        spinner:SetOnChangedFn(onchanged)
+        spinner:SetOnChangedFn(function(selected, old)
+            spinner:SetHoverText(hint_for(spinner:GetSelectedData()))
+            onchanged(selected, old)
+        end)
         spinner:SetSelected(initial_data)
+        spinner:SetHoverText(hint_for(spinner:GetSelectedData()))
 
         return wdg, spinner
     end
@@ -200,25 +257,23 @@ function AutocookPanel:BuildSpinners()
         { text = "理智",   data = "sanity" },
     }
 
-    local foodtype_options = {
-        { text = "全部种类", data = FILTER_ALL },
-    }
-
     local sort_widget, sort_spinner = MakeSpinner(
         "排序", sort_options, self.sort_mode,
         function(selected)
             if self._suppress_change then return end
             self.sort_mode = selected
             self:ApplyFilters()
-        end)
+        end,
+        function(data) return GetOptionHint(sort_options, data) end)
 
     local foodtype_widget, foodtype_spinner = MakeSpinner(
-        "种类", foodtype_options, self.foodtype_filter,
+        "种类", FOODTYPE_OPTIONS, self.foodtype_filter,
         function(selected)
             if self._suppress_change then return end
             self.foodtype_filter = selected
             self:ApplyFilters()
-        end)
+        end,
+        function(data) return GetOptionHint(FOODTYPE_OPTIONS, data) end)
 
     self.sort_spinner = sort_spinner
     self.foodtype_spinner = foodtype_spinner
@@ -286,7 +341,8 @@ function AutocookPanel:BuildRecipeGrid()
         widget.food_img:ScaleToSize(FOOD_SIZE, FOOD_SIZE)
 
         local pot = data.autocook_pot == true
-        local craftable = data.craftable == true
+        -- 调味模式里的料理都是身上已有的成品，直接按"可用"正常显色，不打灰
+        local craftable = data.craftable == true or self.spice_mode
         local nearby = not craftable and data.autocook_nearby == true
         local selected = self.selected == data
         local medal_done = self.medal_food_set[data.prefab] == true
@@ -461,15 +517,11 @@ function AutocookPanel:_BuildPreviewBar(root, y)
 
     for i = 1, #items do
         local prefab = items[i]
-        local ing_name = INGREDIENT_ICON_REMAP[prefab] or prefab
-        local img_name = ing_name .. ".tex"
-        local img_atlas = GetInventoryItemAtlas(img_name, true)
+        local img_atlas, img_name = self:_IngredientAtlas(prefab)
         local img = root:AddChild(Image("images/global.xml", "square.tex"))
         img:ScaleToSize(ingredient_size, ingredient_size)
         img:SetPosition(start_x + (i - 1) * (ingredient_size + x_spacing), y)
-        if img_atlas ~= nil then
-            img:SetTexture(img_atlas, img_name)
-        end
+        img:SetTexture(img_atlas, img_name)
         local display_name = INGREDIENT_NAME_REMAP[prefab] or prefab
         img:SetHoverText(STRINGS.NAMES[string.upper(display_name)] or display_name:gsub("_", " "))
         img._ec_autocook_ingredient = prefab
@@ -490,18 +542,55 @@ function AutocookPanel:_BuildPreviewBar(root, y)
     return y - ingredient_size - 8
 end
 
--- 食材图标（配方区 / 已发现配方）统一带 _ec_autocook_ingredient 标记，
--- 右键时按当前 focus 找出鼠标指向的那一个。
-function AutocookPanel:_FindFocusedIngredient()
-    if self.details_root == nil then
-        return nil
-    end
-    for _, child in pairs(self.details_root.children) do
-        if child.focus and child._ec_autocook_ingredient ~= nil then
-            return child._ec_autocook_ingredient
+-- 按当前鼠标位置命中带指定标记的图标，返回标记值。
+-- 详情区每次点击都会 KillAllChildren 重建图标（见 RefreshDetails），DST 的 focus 只在
+-- 鼠标移动时刷新——鼠标停在原地再点同一图标时新图标没有 focus，靠 focus 找会失效。
+-- 因此优先用官方 GetEntitiesAtScreenPoint 的坐标命中；focus 仅作键盘/无鼠标命中兜底。
+-- 与 confighud「原地刷新避免重建丢焦点」同类问题，这里用坐标命中彻底不受重建影响。
+function AutocookPanel:_FindFocusedMark(mark)
+    if self.details_root == nil then return nil end
+
+    -- 1) 坐标命中：从鼠标下的实体列表里找带标记的 widget（官方 frontend 同款命中源）
+    if TheInput ~= nil and TheSim ~= nil and TheInput.mouse_enabled ~= false then
+        local ents = TheSim:GetEntitiesAtScreenPoint(TheSim:GetPosition())
+        for _, ent in ipairs(ents or {}) do
+            local w = ent.widget
+            while w ~= nil do
+                if w[mark] ~= nil then
+                    return w[mark]
+                end
+                w = w.parent
+            end
         end
     end
-    return nil
+
+    -- 2) 兜底：递归找有 focus 且带标记的图标
+    local function Find(w)
+        if w.focus and w[mark] ~= nil then
+            return w[mark]
+        end
+        for _, child in pairs(w.children or {}) do
+            local found = Find(child)
+            if found ~= nil then return found end
+        end
+        return nil
+    end
+    return Find(self.details_root)
+end
+
+-- 食材图标（预览配方的食材格）带 _ec_autocook_ingredient 标记，右键据此取物
+function AutocookPanel:_FindFocusedIngredient()
+    return self:_FindFocusedMark("_ec_autocook_ingredient")
+end
+
+-- 制作配方食材图标带 _ec_cook_combo_index，左键命中即按整组配方烹饪
+function AutocookPanel:_FindFocusedCookCombo()
+    return self:_FindFocusedMark("_ec_cook_combo_index")
+end
+
+-- 调味粉图标带 _ec_spice_prefab
+function AutocookPanel:_FindFocusedSpice()
+    return self:_FindFocusedMark("_ec_spice_prefab")
 end
 
 -- 检测是否有「已发现配方」数据
@@ -517,9 +606,9 @@ function AutocookPanel:RefreshDetails()
 
     local data = self.selected
     if data == nil then
-        local hint = root:AddChild(Text(HEADERFONT, 20, "点击食谱查看详情", UICOLOURS.BROWN_DARK))
+        local hint = root:AddChild(Text(HEADERFONT, 20,
+            self.spice_mode and "点击料理查看详情" or "点击食谱查看详情", UICOLOURS.BROWN_DARK))
         hint:SetPosition(0, 40)
-        self:_BuildPreviewBar(root, -20)
         return
     end
 
@@ -528,7 +617,6 @@ function AutocookPanel:RefreshDetails()
     local image_size = 110
     local name_font_size = 34
     local title_font_size = 18
-    local body_font_size = 16
 
     -- ===== 复用官方 PopulateRecipeDetailPanel 布局 =====
     local y = top - 11
@@ -551,7 +639,15 @@ function AutocookPanel:RefreshDetails()
 
     local atlas, tex = GetRecipeIcon(data)
     local food_img = root:AddChild(Image(atlas, tex))
-    food_img:ScaleToSize(icon_size, icon_size)
+    -- 身上实体的 inventory 图标不一定是正方形，强制 ScaleToSize 会拉伸；
+    -- 按原始宽高等比缩放到框内，保持长宽比。
+    local iw, ih = food_img:GetSize()
+    if iw ~= nil and ih ~= nil and iw > 0 and ih > 0 then
+        local s = math.min(icon_size / iw, icon_size / ih)
+        food_img:SetScale(s, s, 1)
+    else
+        food_img:ScaleToSize(icon_size, icon_size)
+    end
     food_img:SetPosition(frame:GetPosition())
 
     -- 三维状态徽章（同官方）
@@ -567,59 +663,190 @@ function AutocookPanel:RefreshDetails()
         badge:SetPosition(x, details_y)
         badge.status_value:SetString(tostring(val))
         badge:SetScale(status_scale)
+        badge:SetHoverText(tostring(val))
     end
     AddStatBadge("health", details_x - 60)
     AddStatBadge("hunger", details_x)
     AddStatBadge("sanity", details_x + 60)
 
-    y = y - 12
-    local row_start_y = y
-    local column_offset_x = 80
-
-    -- 食物类型（左列）
-    y = y - title_font_size / 2
-    title = root:AddChild(Text(HEADERFONT, title_font_size, STRINGS.UI.COOKBOOK.FOOD_TYPE_TITLE, UICOLOURS.BROWN_DARK))
-    title:SetPosition(-column_offset_x, y)
-    y = y - title_font_size / 2
-    AddDetailsLine(root, -column_offset_x, y - 2, .5, "quagmire_recipe_line_veryshort.tex")
-    y = y - 8
-    y = y - body_font_size / 2
-    local type_str = STRINGS.UI.FOOD_TYPES[data.recipe_def and data.recipe_def.foodtype or FOODTYPE.GENERIC]
-        or STRINGS.UI.COOKBOOK.FOOD_TYPE_UNKNOWN
-    local type_tags = root:AddChild(Text(HEADERFONT, body_font_size, type_str, UICOLOURS.BROWN_DARK))
-    type_tags:SetPosition(-column_offset_x, y)
-    y = y - body_font_size / 2 - 4
-
-    y = row_start_y
-
-    -- 烹饪时间（右列，替代官方的 Perish Rate）
-    y = y - title_font_size / 2
-    title = root:AddChild(Text(HEADERFONT, title_font_size, STRINGS.UI.COOKBOOK.COOKINGTIME_TITLE, UICOLOURS.BROWN_DARK))
-    title:SetPosition(column_offset_x, y)
-    y = y - title_font_size / 2
-    AddDetailsLine(root, column_offset_x, y - 2, .5, "quagmire_recipe_line_veryshort.tex")
-    y = y - 8
-    y = y - body_font_size / 2
-    local time_str = GetCookingTimeString(data.cooktime or (data.recipe_def and data.recipe_def.cooktime))
-    local time_tags = root:AddChild(Text(HEADERFONT, body_font_size, time_str, UICOLOURS.BROWN_DARK))
-    time_tags:SetPosition(column_offset_x, y)
-    y = y - body_font_size / 2 - 4
-
-    -- ===== 预览条（固定区块；反向配方标在左侧食谱网格） =====
-    y = y - 15
-    y = self:_BuildPreviewBar(root, y)
-
-    -- ===== 已发现配方（复用官方 _SetupRecipeIngredientDetails） =====
-    y = y - 15
-    if self:_HasIngredientData(data.prefab) then
-        y = y - title_font_size / 2
-        title = root:AddChild(Text(HEADERFONT, title_font_size, STRINGS.UI.RECIPE_BOOK.DETAILS_LABEL_RECIPES, UICOLOURS.BROWN_DARK))
-        title:SetPosition(0, y)
-        y = y - title_font_size / 2
-        AddDetailsLine(root, 0, y - 2, .49)
-        y = y - 10
-        self:_SetupIngredientDetails(data.prefab, root, y)
+    if self.spice_mode then
+        -- 调味模式：预览条与已发现配方都不适用，换成调味粉网格（1+1 组合）
+        self:_BuildSpiceGrid(root, y - 30)
+        return
     end
+
+    -- ===== 当前料理制作配方：两列，左键点击按配方直接烹饪 =====
+    y = y - 15
+    self:_BuildCookCombos(root, y - 15)
+end
+
+-- 食材图标只取数据层从身上实体解析好的 atlas/image，不做任何图集名猜测
+function AutocookPanel:_IngredientAtlas(prefab)
+    local icon = self.ingredient_icons ~= nil and self.ingredient_icons[prefab] or nil
+    if icon ~= nil and icon.atlas ~= nil and icon.image ~= nil then
+        return icon.atlas, icon.image
+    end
+    return COOKBOOK_ATLAS, "cookbook_missing.tex"
+end
+
+-- preview_combos = { {prefab,...}, ... }，每项是一个可投料组合。
+-- 两列滚动网格：每个 cell 是一条配方，内部每个食材独立底框 + Image，
+-- 点其中任意一个就按该整组配方烹饪。
+function AutocookPanel:_BuildCookCombos(root, y)
+    local combos = self.preview_combos
+    if combos == nil or #combos == 0 then
+        return
+    end
+
+    AddDetailsLine(root, 0, y, 0.49)
+
+    local ingredient_size = 30
+    local x_spacing = 2
+
+    local function CellCtor(context, index)
+        local w = Widget("cook-combo-cell-" .. index)
+        w.backings, w.icons = {}, {}
+        for j = 1, 4 do
+            local backing = w:AddChild(Image(COOKBOOK_ATLAS, "ingredient_slot.tex"))
+            backing:ScaleToSize(ingredient_size, ingredient_size)
+            backing:SetClickable(false)
+            table.insert(w.backings, backing)
+            local img = w:AddChild(Image("images/global.xml", "square.tex"))
+            img:ScaleToSize(ingredient_size, ingredient_size)
+            table.insert(w.icons, img)
+        end
+        return w
+    end
+
+    local function CellApply(context, widget, data, index)
+        widget.data = data
+        if data == nil then
+            widget:Hide()
+            return
+        end
+        widget:Show()
+        local n = #data
+        local total_w = n * ingredient_size + (n - 1) * x_spacing
+        local start_x = -total_w / 2 + ingredient_size / 2
+        for j = 1, 4 do
+            local prefab = data[j]
+            local backing, img = widget.backings[j], widget.icons[j]
+            if prefab ~= nil then
+                local x = start_x + (j - 1) * (ingredient_size + x_spacing)
+                backing:SetPosition(x, 0)
+                backing:Show()
+                local atlas, tex = self:_IngredientAtlas(prefab)
+                img:SetTexture(atlas, tex)
+                img:SetPosition(x, 0)
+                local display_name = INGREDIENT_NAME_REMAP[prefab] or prefab
+                img:SetHoverText(STRINGS.NAMES[string.upper(display_name)]
+                    or display_name:gsub("_", " "))
+                img._ec_cook_combo_index = index
+                -- 同一个图标也要能被右键识别为取物目标（左键整组烹饪 / 右键取该食材）
+                img._ec_autocook_ingredient = prefab
+                img:Show()
+            else
+                backing:Hide()
+                img:Hide()
+            end
+        end
+    end
+
+    local cell_w, cell_h = 158, 38
+    local grid_top = y - 8
+    local grid_bottom = -DETAILS_H / 2 + 20
+    local rows = math.max(1, math.floor((grid_top - grid_bottom) / cell_h))
+    local grid = root:AddChild(TEMPLATES.ScrollingGrid(
+        combos,
+        {
+            context = {},
+            widget_width  = cell_w,
+            widget_height = cell_h,
+            num_visible_rows = rows,
+            num_columns      = 2,
+            item_ctor_fn = CellCtor,
+            apply_fn     = CellApply,
+            end_offset   = 1,
+            scrollbar_offset = 8,
+            scrollbar_height_offset = -8,
+        }))
+    grid:SetPosition(0, grid_top - rows * cell_h / 2)
+    HideScrollBar(grid)
+end
+
+-- 调味粉网格：6 列滚动网格，数据层注入 self.spices，
+-- 每项含 prefab/name/atlas/image（atlas/image 来自身上实体的真实贴图）
+local function SpiceItemAtlas(spice)
+    local atlas, tex = spice.atlas, spice.image
+    if atlas ~= nil and tex ~= nil then
+        return atlas, tex
+    end
+    tex = spice.prefab .. ".tex"
+    -- 兜底：身上的实体没给出贴图时才按 prefab 查图集
+    atlas = GetInventoryItemAtlas(tex, true) or GetInventoryItemAtlas(tex)
+    if atlas ~= nil and TheSim:AtlasContains(atlas, tex) then
+        return atlas, tex
+    end
+    return COOKBOOK_ATLAS, "cookbook_missing.tex"
+end
+
+function AutocookPanel:_BuildSpiceGrid(root, y)
+    AddDetailsLine(root, 0, y, 0.49)
+
+    local function CellCtor(context, index)
+        local w = Widget("spice-cell-" .. index)
+        local icon_size = 50
+        w.backing = w:AddChild(Image(COOKBOOK_ATLAS, "ingredient_slot.tex"))
+        w.backing:ScaleToSize(icon_size, icon_size)
+        w.backing:SetClickable(false)
+        w.img = w:AddChild(Image("images/global.xml", "square.tex"))
+        w.img:ScaleToSize(icon_size, icon_size)
+        w.focus_forward = w.img
+        return w
+    end
+
+    local function CellApply(context, widget, data, index)
+        widget.data = data
+        if data == nil then
+            widget:Hide()
+            return
+        end
+        widget:Show()
+        local atlas, tex = SpiceItemAtlas(data)
+        widget.img:SetTexture(atlas, tex)
+        widget.img:SetHoverText(data.name)
+        widget.img._ec_spice_prefab = data.prefab
+    end
+
+    -- ScrollingGrid 的裁剪区以自身位置为中心（scissor_y = -height/2），
+    -- 所以要按"分割线下沿 → 详情区底"算出可用高度，再把中心放到该区间中点。
+    local cell = 56
+    local grid_top = y - 8
+    local grid_bottom = -DETAILS_H / 2 + 20
+    local rows = math.max(1, math.floor((grid_top - grid_bottom) / cell))
+    local grid_height = rows * cell
+
+    local grid = root:AddChild(TEMPLATES.ScrollingGrid(
+        self.spices,
+        {
+            context = {},
+            widget_width  = cell,
+            widget_height = cell,
+            num_visible_rows = rows,
+            num_columns      = 6,
+            item_ctor_fn = CellCtor,
+            apply_fn     = CellApply,
+            end_offset   = 1,   -- 滚到底时最后一行完整可见
+            scrollbar_offset = 8,
+            scrollbar_height_offset = -8,
+        }))
+    grid:SetPosition(0, grid_top - grid_height / 2)
+    HideScrollBar(grid)
+end
+
+function AutocookPanel:SetSpiceList(spices)
+    self.spices = spices or {}
+    self:RefreshDetails()
 end
 
 -------------------------------------------------------------------------------
@@ -685,9 +912,10 @@ function AutocookPanel:OnUpdate(dt)
     end
 end
 
-function AutocookPanel:SetPreviewCombos(combos, cookable)
+function AutocookPanel:SetPreviewCombos(combos, cookable, ingredient_icons)
     self.preview_combos = combos
     self.preview_cookable = cookable == true
+    self.ingredient_icons = ingredient_icons or {}
     self.preview_index = 1
     self:RefreshDetails()
 end
@@ -718,7 +946,12 @@ function AutocookPanel:SetRecipeList(recipes)
         self.selected = self.all_recipes[1]
     end
 
+    -- 换新食谱目录（换锅 / 换调味站）后清掉上一轮的预览并立刻刷新详情，
+    -- 否则详情区会残留上一道烹饪面板的料理。
+    self.preview_combos = nil
+    self.preview_cookable = false
     self:BuildFoodtypeOptions()
+    self:RefreshDetails()
 end
 
 -- 未手动选过食谱时，自动落在「可一键烹饪」的食谱上；
@@ -817,42 +1050,10 @@ function AutocookPanel:SetMedalFoodSet(food_set)
 end
 
 function AutocookPanel:BuildFoodtypeOptions()
-    local seen = {}
-    for _, recipe in ipairs(self.all_recipes) do
-        seen[recipe.foodtype or FOODTYPE.GENERIC] = true
-    end
-
-    local foodtypes = {}
-    for foodtype in pairs(seen) do
-        table.insert(foodtypes, foodtype)
-    end
-    table.sort(foodtypes, function(a, b)
-        return GetFoodTypeName(a) < GetFoodTypeName(b)
-    end)
-
-    local options = { { text = "全部种类", data = FILTER_ALL } }
-    for _, foodtype in ipairs(foodtypes) do
-        table.insert(options, { text = GetFoodTypeName(foodtype), data = foodtype })
-    end
-
     self._suppress_change = true
-
-    self.foodtype_spinner:SetOptions(options)
-
-    local still_valid = self.foodtype_filter == FILTER_ALL
-    if not still_valid then
-        for _, option in ipairs(options) do
-            if option.data == self.foodtype_filter then
-                still_valid = true
-                break
-            end
-        end
-    end
-    if not still_valid then
-        self.foodtype_filter = FILTER_ALL
-    end
+    self.foodtype_spinner:SetOptions(FOODTYPE_OPTIONS)
     self.foodtype_spinner:SetSelected(self.foodtype_filter)
-
+    self.foodtype_spinner:SetHoverText(GetOptionHint(FOODTYPE_OPTIONS, self.foodtype_filter))
     self._suppress_change = false
 end
 
@@ -860,6 +1061,31 @@ end
 -- 筛选 / 排序
 -------------------------------------------------------------------------------
 function AutocookPanel:ApplyFilters()
+    -- 筛选口径对齐官方 cookbookpage_crockpot.lua:611：其他=非肉非素，
+    -- 副作用看 oneat_desc/temperature，不完整看 TheCookbook 的配方发现数据。
+    local function KeepByFilter(recipe)
+        local filter = self.foodtype_filter
+        if filter == FILTER_ALL then
+            return true
+        end
+        local foodtype = recipe.foodtype or FOODTYPE.GENERIC
+        if filter == FOODTYPE.MEAT then
+            return foodtype == FOODTYPE.MEAT
+        elseif filter == FOODTYPE.VEGGIE then
+            return foodtype == FOODTYPE.VEGGIE
+        elseif filter == FILTER_OTHER then
+            return foodtype ~= FOODTYPE.MEAT and foodtype ~= FOODTYPE.VEGGIE
+        elseif filter == FILTER_SIDEEFFECTS then
+            local def = recipe.recipe_def or {}
+            return def.oneat_desc ~= nil or def.temperature ~= nil
+        elseif filter == FILTER_INCOMPLETE then
+            local known = TheCookbook ~= nil and TheCookbook.preparedfoods ~= nil
+                and TheCookbook.preparedfoods[recipe.prefab] or nil
+            return known == nil or known.recipes == nil or not known.has_eaten
+        end
+        return true
+    end
+
     -- 锅内已填食材：网格只显示反向预测出来的料理，避免已确认结果旁边还堆着无关食谱。
     -- 没有任何预测料理能对应到食谱目录时，退化为正常显示全部食谱。
     local pot_only = false
@@ -875,12 +1101,15 @@ function AutocookPanel:ApplyFilters()
         local keep = true
 
         if keep and pot_only then
-            keep = recipe.autocook_pot == true
+            -- 锁定用户当前选中项：锅内填了食材后网格只显示反向预测料理，
+            -- 但若把手动选中的料理也筛掉，下面会清掉 _user_selected 并自动改选，
+            -- 导致「我想做的料理」被填进去的食材顶掉。这里始终保留选中项。
+            keep = recipe.autocook_pot == true or recipe == self.selected
         end
 
         -- 只看预测料理时忽略食物类型筛选，否则可能把预测结果全筛掉
-        if keep and not pot_only and self.foodtype_filter ~= FILTER_ALL then
-            keep = (recipe.foodtype or FOODTYPE.GENERIC) == self.foodtype_filter
+        if keep and not pot_only and not KeepByFilter(recipe) then
+            keep = false
         end
 
         if keep then
@@ -987,8 +1216,8 @@ function AutocookPanel:OnCellClicked(data)
     self:RefreshDetails()
 
     -- 单击即取预览：可做 / 附近有材料都要能看到所需食材（右键取物入口）；
-    -- 无材料由 on_fill 清掉旧预览，真正投料仍按实时库存门控。
-    if self.on_fill ~= nil then
+    -- 调味模式只是选中料理，没有组合预览，不需要 on_fill。
+    if not self.spice_mode and self.on_fill ~= nil then
         self.on_fill(self, data)
     end
 end

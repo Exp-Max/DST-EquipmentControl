@@ -91,16 +91,9 @@ local function WortoxAllegianceTrigger(target)
         return false
     end
 
-    -- 检测回响状态
-    -- 注：finishportalhoptask 和 debuffable:HasDebuff 都是服务端专用，
-    -- 客户端无法访问。客户端唯一可靠的方式是通过 player_classified
-    -- 上的 freesoulhops netvar（该值在服务端 SetNetvar 时同步到客户端）。
-    -- _freesoulhop_counter 通过客户端事件 freesoulhopschanged 更新，
-    -- 作为备用方案。
-    local classified = ThePlayer.player_classified
-    local has_echo = (classified and classified.freesoulhops and classified.freesoulhops:value() > 0)
-                    or (ThePlayer._freesoulhop_counter and ThePlayer._freesoulhop_counter > 0)
-    if not has_echo then
+    -- 检测回响状态：统一走 PlayerUtil 的官方 netvar 读取。
+    -- finishportalhoptask / debuffable:HasDebuff 都是服务端专用，客户端不可达。
+    if not PlayerUtil:IsSoulEchoActive() then
         ThePlayer._wortox_triggered_entities = nil  -- 回响结束，清空每生物追踪
         return false
     end

@@ -68,6 +68,11 @@ function ItemUtil:HasTag(item, tag)
     return item ~= nil and item:HasTag(tag)
 end
 
+-- 可直接播种的农作物物品（种子等）；玩家是否具备播种能力由 PlayerUtil 判断。
+function ItemUtil:IsFarmSeed(item)
+    return self:HasTag(item, "deployedfarmplant")
+end
+
 function ItemUtil:GetPerish(item)
     local classified = self:GetClassified(item)
     return classified and classified.perish:value() / 62 or 0
@@ -1593,6 +1598,27 @@ end
 function ItemUtil:IsSameIngredientKind(a, b)
     local sa, sb = self:GetIngredientTagSignature(a), self:GetIngredientTagSignature(b)
     return sa ~= nil and sa == sb
+end
+
+-- 调味成品判定：portablespicer 配方表里的 prefab 就是「料理 + 调味粉」的产物。
+-- 只读官方动态表，mod 通过 AddCookerRecipe 注册的调味料理自动进来；不枚举配方名。
+function ItemUtil:IsSpicedFood(prefab)
+    local recipes = cooking.recipes.portablespicer
+    return prefab ~= nil and recipes ~= nil and recipes[prefab] ~= nil
+end
+
+-- 调味粉 prefab 判定：由配方表里的 spice 字段反推小写 prefab
+function ItemUtil:IsSpice(prefab)
+    local recipes = cooking.recipes.portablespicer
+    if prefab == nil or recipes == nil then
+        return false
+    end
+    for _, recipe in pairs(recipes) do
+        if recipe.spice ~= nil and string.lower(recipe.spice) == prefab then
+            return true
+        end
+    end
+    return false
 end
 
 return ItemUtil

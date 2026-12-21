@@ -2,9 +2,9 @@
 -- 动态配置层：替代 modinfo 的 GetModConfigData，供 HUD 内实时开关并持久化
 --
 -- 唯一权威：MOD_EQUIPMENT_CONTROL.CONFIG（key => value），读写都走这里。
--- 存盘时机：改动只写内存（不落盘），由 modmain 在 playerdeactivated（退出世界 /
---          断开连接 / 洞穴迁移）时统一 Config:Save() 一次。改配置本就不频繁，
---          无需每次写盘，也无需防抖。
+-- 存盘时机：由 Config:Set() 统一负责——值真正变化时才写盘一次（Config:Save(true)）。
+--          调用方只管设置值，不要再额外调用 ConfigSave，避免一次改动写两遍。
+--          modmain 的 playerdeactivated 兜底 Save() 只在有未落盘改动时生效。
 --
 -- 读取语义：stored 里没有的 key 回落到 CONFIG_DEFAULTS。
 --  ⚠ 回落判断必须写成 `if v == nil then return 默认 end`，
@@ -116,6 +116,8 @@ local CONFIG_DEFAULTS = {
     QUICK_ACTION_MEDAL_PLANT_MANDRAKE = true,
     QUICK_ACTION_MEDAL_BURY_GREENGEM  = true,
     QUICK_ACTION_MEDAL_TREE_LEVEL_UP  = true,
+    QUICK_ACTION_MEDAL_PUT_IN_THE_SEEDS = true,
+    QUICK_ACTION_MEDAL_PLANT_SEED       = true,
     QUICK_ACTION_MEDAL_WORMWOOD_FLOWER = true,
     QUICK_ACTION_MEDAL_MAKE_COOLDOWN  = true,
     QUICK_ACTION_MEDAL_GRINDING       = true,
@@ -134,11 +136,15 @@ local CONFIG_DEFAULTS = {
     GRIDALIGN_HIDEPLACER   = true,   -- 隐藏建造虚影（老牌 GP 的 HIDEPLACER）
     GRIDALIGN_HIDEPERCENT  = false,  -- 隐藏鼠标上物品的耐久
     GRIDALIGN_HIDEQUANTITY = false,  -- 隐藏鼠标上物品的数量
-    GRIDALIGN_DROP         = true,   -- 丢弃对齐（落点吸附到瓦片中心；网格视觉由真实地皮分界线提供）
+    GRIDALIGN_DROP         = true,   -- 丢弃对齐（落点吸附到当前网格的格点，网格视觉由本模块自绘贴片提供）
     GRIDALIGN_DEPLOY       = true,   -- 部署对齐
     GRIDALIGN_BUILD        = true,   -- 建造对齐
     GRIDALIGN_TRANSPARENCY = false,  -- 半透明网格（开关：启用半透明后 alpha 取 GRIDALIGN_ALPHA 的值）
     GRIDALIGN_ALPHA        = 0.6,    -- 网格透明度（0.0~1.0；仅 GRIDALIGN_TRANSPARENCY 开启时生效）
+    -- 锄地网格互斥档位：0=关 / 1=2x2 / 2=3x3 / 3=4x4(默认间距下自动降为 3x3)
+    --                      / 4=六边形(按官方锄地间距自适应行列与错行，相邻瓦片互补)
+    -- 手持锄头且光标落在耕地地皮时显示网格并把 TILL 吸附到最近锄地点；批量锄地不做。
+    GRIDALIGN_FARM         = 0,
 
     -- 血条（EC 自研 modhealthbar 实体血条 + Show Me/Insight 真实血量数据源）
     HEALTHBAR_ENABLED   = true,   -- 总开关：关掉则完全不显示怪物血条
@@ -178,6 +184,7 @@ end
 
 local stored = {}
 local dirty  = false
+local save_serial = 0  -- 每次发起保存自增；回调只认最后一次，避免旧回调清掉后续修改的 dirty
 -- 配置存盘走异步读取（本地 unsafedata/ 或 TheSim 持久化）：启动早期同步 GetPersistentString 尚未就绪，
 -- 用回调把读回的值并入 stored（不覆盖已改动的键）。模块在 Init 阶段才读 CONFIG，彼时存盘已就绪。
 FileSystem:LoadTableFromFile(CONFIG_FILE, function(tbl)
@@ -210,12 +217,23 @@ function Config:Set(key, value)
     Config:Save(true)
 end
 
--- 由 modmain 在 playerdeactivated 时调用；force = true 可无视 dirty 强制落盘
+-- 由 Config:Set 即时调用（force=true）；modmain 的 playerdeactivated 兜底调用（仅 dirty 时写）。
+-- dirty 只在 FileSystem 成功回调里清除：失败时保留 dirty，下次 Save 会重试。
+-- 每次发起保存递增 save_serial，旧回调到达时 serial 已过期，不会清掉期间新修改的 dirty。
 function Config:Save(force)
     if not (dirty or force) then return end
     print("[EC:Config] Save force=" .. tostring(force) .. " dirty=" .. tostring(dirty))
-    FileSystem:SaveTableToFile(CONFIG_FILE, stored)
-    dirty = false
+    save_serial = save_serial + 1
+    local serial = save_serial
+    FileSystem:SaveTableToFile(CONFIG_FILE, stored, function(success)
+        if serial ~= save_serial then return end  -- 过期回调：期间已有新保存，不再处理 dirty
+        if success then
+            dirty = false
+        else
+            -- 保存失败：保留 dirty，下一次 Set 或退出兜底 Save() 会重试
+            print("[EC:Config] Save failed, dirty kept (serial=" .. tostring(serial) .. ")")
+        end
+    end)
 end
 
 -------------------------------------------------------------------------------
@@ -238,9 +256,6 @@ MEC.CONFIG = setmetatable({}, {
         Config:Set(k, v)
     end,
 })
-
--- 即时落盘：HUD 切换配置后调用，避免仅依赖 playerdeactivated 时机（异常退出/切世界遗漏）
-MEC.ConfigSave = function() Config:Save(true) end
 
 -- 自动装备开关：读写转发到 CONFIG 的 AUTO_EQUIP_<分类>，
 -- 使 widgets/itembutton 的中键切换与各 Auto 模块的读取自动获得持久化，调用方无需改动。

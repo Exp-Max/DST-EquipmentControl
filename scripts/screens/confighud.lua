@@ -101,7 +101,7 @@ local SB_HOFFSET   = -50         -- 官方 scrollbar_height_offset
 -------------------------------------------------------------------------------
 -- 右侧贴边停靠
 -------------------------------------------------------------------------------
-local TAB_OUTER  = 30            -- 收起态：把手中心距屏幕右缘内缩（crafting_tab 256×0.4 半宽≈51）
+local TAB_INSET  = 30            -- 把手像官方 CraftingMenuPinBar 那样在 root 内左移 30；root 收起归零
 local OPENED_X   = FRAME_W / 2 + SIDE_EDGE + FRAME_W / 2 + 10   -- 展开态 root 左移量：面板外缘正好落在屏幕右缘
 
 --------------------------------------------------------------------------------
@@ -262,7 +262,13 @@ local FEATURES = {
     { conf = "HEALTHBAR", label = "血条显示", icon = "meat",
         hint = "怪物血条：EC 自研实体血条，真实血量来自 Show Me / 中文 Show Me / Insight",
         sub = {
-            { type = "toggle", label = "血条总开关", config_key = "HEALTHBAR_ENABLED" },
+            { type = "toggle", label = "血条总开关", config_key = "HEALTHBAR_ENABLED",
+                on_toggle = function()
+                    local tracker = ThePlayer and ThePlayer.components.damagetracker
+                    if tracker then
+                        tracker:SetHealthbarEnabled(MOD_EQUIPMENT_CONTROL.CONFIG.HEALTHBAR_ENABLED)
+                    end
+                end },
             { type = "toggle", label = "本地伤害预测", config_key = "DAMAGE_ESTIMATION" },
         } },
     { conf = "MOUSE_THROUGH", label = "鼠标穿透", icon = "orangestaff",
@@ -313,6 +319,7 @@ local FEATURES = {
             { type = "toggle", label = "种曼德拉",       config_key = "QUICK_ACTION_MEDAL_PLANT_MANDRAKE" },
             { type = "toggle", label = "埋绿宝石",       config_key = "QUICK_ACTION_MEDAL_BURY_GREENGEM" },
             { type = "toggle", label = "嫁接升级",       config_key = "QUICK_ACTION_MEDAL_TREE_LEVEL_UP" },
+            { type = "toggle", label = "活木塞种",       config_key = "QUICK_ACTION_MEDAL_PUT_IN_THE_SEEDS" },
             { type = "toggle", label = "旋花藤",         config_key = "QUICK_ACTION_MEDAL_WORMWOOD_FLOWER" },
             { type = "toggle", label = "强制冷却",       config_key = "QUICK_ACTION_MEDAL_MAKE_COOLDOWN" },
             { type = "toggle", label = "研磨",           config_key = "QUICK_ACTION_MEDAL_GRINDING" },
@@ -354,7 +361,16 @@ local FEATURES = {
                 { type = "toggle", label = "隐藏物品数量", config_key = "GRIDALIGN_HIDEQUANTITY" },
                 { type = "toggle", label = "半透明网格",   config_key = "GRIDALIGN_TRANSPARENCY" },
                 { type = "slider", label = "透明度",       config_key = "GRIDALIGN_TRANSPARENCY",
-                  value_key = "GRIDALIGN_ALPHA", min = 0.1, max = 1.0, step = 0.05 },
+                value_key = "GRIDALIGN_ALPHA", min = 0.1, max = 1.0, step = 0.05 },
+                { type = "action", label = function()
+                    local names = { [0] = "关", [1] = "2x2", [2] = "3x3", [3] = "4x4", [4] = "六边形" }
+                    local mode = MOD_EQUIPMENT_CONTROL.CONFIG.GRIDALIGN_FARM or 0
+                    return "锄地网格：" .. (names[mode] or tostring(mode))
+                end, fn = function()
+                    local mode = MOD_EQUIPMENT_CONTROL.CONFIG.GRIDALIGN_FARM or 0
+                    MOD_EQUIPMENT_CONTROL.CONFIG.GRIDALIGN_FARM = (mode + 1) % 5
+                    refresh()
+                end },
             }
         end)() },
 
@@ -425,22 +441,23 @@ local ConfigHUD = Class(Widget, function(self, owner, is_left_aligned, dock)
         self.body:SetPosition(0, 0)
     else
         -- 右贴边（screen_right / 旧锚点模式通用）：self 原点=屏幕右缘中点（right_root 为 ANCHOR_RIGHT+ANCHOR_MIDDLE）。
-        -- 真·官方旅行：把手与面板同属 root（一个滑动容器），一起平移；
-        --   关时把手在右缘、面板推到屏幕外；开时面板外缘贴右缘、把手落在其内侧（左侧）边缘，二者始终成一整体移动。
-        self.closed_pos = Vector3(-TAB_OUTER, 0, 0) -- 关：把手(局部 0)内缩 TAB_OUTER；面板在屏幕外且 body:Hide()
+        -- 照官方 CraftingMenuHUD：root 只在开关时整体平移；把手和面板是 root 的两个兄弟，
+        --   把手在 root 内左移 30 且置于面板下层（pinbar:MoveToBack），展开后落在面板左侧、不与面板重叠。
+        self.closed_pos = Vector3(0, 0, 0)          -- 关：root 归零，把手右缘贴屏幕边；面板在屏幕外且 body:Hide()
         self.opened_pos = Vector3(-OPENED_X, 0, 0)  -- 开：root 左移 OPENED_X，面板外缘正好落在屏幕右缘
         self.root:SetPosition(self.closed_pos:Get())
 
-        -- 面板：外缘贴屏幕右缘；把手在其内侧（左侧）边缘
+        -- 面板：中心在 root 原点右侧，左缘在 root 局部 +5，与左侧把手分列不重叠
         self.body = self.root:AddChild(Widget("ConfigHUD_Body"))
-        self.body:SetPosition(FRAME_W / 2 + 10, 0)  -- 局部：面板中心在把手右侧，左缘与把手重叠拼接
+        self.body:SetPosition(FRAME_W / 2 + 10, 0)
 
-        -- 把手（与面板同属 root，随面板一起平移；关在屏幕内缘、开在面板内缘）
+        -- 把手：官方 CraftingMenuPinBar 的 -30 锚点放在 tabbar 自己身上，root 不再承担该偏移。
+        -- 0.73 缩放 + x=-9 + 镜像 ±0.4/±0.45；y 不照搬官方 378（官方在屏幕右上，本抽屉保持右中）。
         self.tabbar = self.root:AddChild(Widget("ConfigHUD_TabBar"))
-        self.tabbar:SetScale(1)
-        self.tabbar:SetPosition(0, 0)               -- root 局部原点：关时(closed_pos)落在屏幕内，开时(opened_pos)在面板内缘
+        self.tabbar:SetScale(0.73)
+        self.tabbar:SetPosition(-TAB_INSET, 0)      -- 官方 is_left=false 的 -30
         self.tab_button = self.tabbar:AddChild(ImageButton(CRAFTING_ATLAS, "crafting_tab.tex", "crafting_tab.tex", nil, nil, nil, {1,1}, {0,0}))
-        self.tab_button:SetPosition(0, 0)
+        self.tab_button:SetPosition(-9, 0)          -- 官方 is_left=false 的 -9，经 0.73 缩放后右缘贴屏幕边
         self.tab_button:SetNormalScale(-0.4, 0.4)   -- 左右镜像翻转（把手在面板左侧、nub 朝左指向面板）
         self.tab_button:SetFocusScale(-0.45, 0.45)
     end
@@ -581,7 +598,7 @@ local ConfigHUD = Class(Widget, function(self, owner, is_left_aligned, dock)
     self.is_open = false
     self.collapsed = true
     self.body:Hide()          -- 收起时彻底隐藏面板，避免常驻巨面板
-    self:MoveToFront()        -- 提到 controls 最前，避免被其他 HUD（背包/制作栏）遮挡
+    self.tabbar:MoveToBack()  -- 官方 pinbar:MoveToBack：把手在 body 下层；构造期 self 无 parent 不能 self:MoveToFront
 
     if self.centered then
         -- centered 模式（极少用）：自行按屏幕尺寸/缩放定位，并在变化时重定位
@@ -726,7 +743,7 @@ function ConfigHUD:ShowSubPanel(feature)
                             MOD_EQUIPMENT_CONTROL.SetFilterRemoved(it.filter_key, not MOD_EQUIPMENT_CONTROL.IsFilterRemoved(it.filter_key))
                         elseif it.config_key then
                             MOD_EQUIPMENT_CONTROL.CONFIG[it.config_key] = not MOD_EQUIPMENT_CONTROL.CONFIG[it.config_key]
-                            if MOD_EQUIPMENT_CONTROL.ConfigSave then MOD_EQUIPMENT_CONTROL.ConfigSave() end   -- 即时落盘，保证持久化
+                            -- Config:Set 已在值变化时即时落盘，这里不再重复保存
                             -- 可选：翻转后的副作用刷新（如几何对齐需重建对齐动作集 / 插撤官方网格档位）
                             if it.on_toggle then it.on_toggle() end
                         elseif feature.get_state then
@@ -955,7 +972,6 @@ function ConfigHUD:BuildSlider(sl)
         local cur = MOD_EQUIPMENT_CONTROL.CONFIG[sl.value_key] or sl.min
         if newval ~= cur then
             MOD_EQUIPMENT_CONTROL.CONFIG[sl.value_key] = newval
-            if MOD_EQUIPMENT_CONTROL.ConfigSave then MOD_EQUIPMENT_CONTROL.ConfigSave() end
             AfterChange(newval)
         end
     end
@@ -980,7 +996,6 @@ function ConfigHUD:BuildSlider(sl)
         local max = GetMax()
         local newval = math.clamp((MOD_EQUIPMENT_CONTROL.CONFIG[sl.value_key] or sl.min) - sl.step, sl.min, max)
         MOD_EQUIPMENT_CONTROL.CONFIG[sl.value_key] = newval
-        if MOD_EQUIPMENT_CONTROL.ConfigSave then MOD_EQUIPMENT_CONTROL.ConfigSave() end
         AfterChange(newval)
     end)
 
@@ -989,7 +1004,6 @@ function ConfigHUD:BuildSlider(sl)
         local max = GetMax()
         local newval = math.clamp((MOD_EQUIPMENT_CONTROL.CONFIG[sl.value_key] or sl.min) + sl.step, sl.min, max)
         MOD_EQUIPMENT_CONTROL.CONFIG[sl.value_key] = newval
-        if MOD_EQUIPMENT_CONTROL.ConfigSave then MOD_EQUIPMENT_CONTROL.ConfigSave() end
         AfterChange(newval)
     end)
 
@@ -1003,7 +1017,6 @@ function ConfigHUD:BuildSlider(sl)
             newval = math.clamp(newval, sl.min, max)
             if newval ~= cur then
                 MOD_EQUIPMENT_CONTROL.CONFIG[sl.value_key] = newval
-                if MOD_EQUIPMENT_CONTROL.ConfigSave then MOD_EQUIPMENT_CONTROL.ConfigSave() end
                 AfterChange(newval)
             end
             return true
@@ -1137,6 +1150,7 @@ function ConfigHUD:SetOpen(is_open)
         -- 原来无条件 SetFocus() 把焦点钉在分类格上，WASD 立刻能沿 Grid 挪动它。
     else
         self:ClearFocus()   -- 收起时清掉面板内残留焦点，避免继续挂在前台焦点链上
+        self:MoveToFront()     -- 收起后把手也要置顶，避免被后续 HUD 遮挡
         self.root:MoveTo(self.root:GetPosition(), self.closed_pos, MOVE_TIME, function()
             self.body:Hide()
         end)
