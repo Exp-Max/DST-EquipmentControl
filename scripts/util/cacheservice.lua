@@ -1,5 +1,14 @@
 local CacheService, Cache = {}, {}
 local NegativeCache = {}
+local spawning = false
+
+function CacheService:IsSpawning()
+    return spawning
+end
+
+function CacheService:SetSpawning(value)
+    spawning = value == true
+end
 
 local function CacheItem(item)
     if not item then return end
@@ -177,7 +186,7 @@ function CacheService:GetCachedItem(item)
         return nil
     end
 
-    MOD_EQUIPMENT_CONTROL.SPAWNING = true
+    CacheService:SetSpawning(true)
     local sim = TheWorld and TheWorld.ismastersim
     if TheWorld then
         TheWorld.ismastersim = true
@@ -195,7 +204,7 @@ function CacheService:GetCachedItem(item)
     if TheWorld then
         TheWorld.ismastersim = sim
     end
-    MOD_EQUIPMENT_CONTROL.SPAWNING = false
+    CacheService:SetSpawning(false)
 
     if ok and entry then
         Cache[item.prefab] = entry

@@ -125,6 +125,31 @@ local function IsSuppressed(requester, slot)
 end
 
 local AUTO_EQUIP_RULES = {}
+local automedal_api = nil
+local plant_grid_point = nil
+
+-- 自动勋章模块间接口注册。
+-- 自动勋章负责注册，其它自动模块通过 ConfigUtil 获取。
+function ConfigUtil:SetAutoMedalAPI(api)
+    automedal_api = api
+end
+
+function ConfigUtil:GetAutoMedalAPI()
+    return automedal_api
+end
+
+-- 快速动作与网格对齐模块之间的种植落点接口。
+function ConfigUtil:ClearPlantGridPoint()
+    plant_grid_point = nil
+end
+
+function ConfigUtil:SetPlantGridPoint(point)
+    plant_grid_point = point
+end
+
+function ConfigUtil:GetPlantGridPoint()
+    return plant_grid_point
+end
 
 function ConfigUtil:SetAutoEquipRule(requester, fn)
     AUTO_EQUIP_RULES[requester] = fn

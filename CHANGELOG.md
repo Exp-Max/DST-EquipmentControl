@@ -1,5 +1,16 @@
 # Equipment Control 修改记录
 
+## 2026-12-22 — 自动勋章 PlayerController 钩子统一由 ActionUtil 分发
+
+`scripts/Auto/automedal.lua`：将 `DoAction` 改用既有 `RegisterDoActionInterceptor`；新增
+`RegisterActionButtonHandler` 与 `RegisterAttackTargetHandler`，分别接管动作键和攻击目标观察，
+避免自动勋章直接覆盖控制器实例方法。
+
+`scripts/util/actionutil.lua`：新增两个实例级、优先级排序的分发通道。动作键处理器在原生
+`DoActionButton` 前运行；攻击目标处理器在原生 `GetAttackTarget` 后运行并保留目标返回值。
+
+验证：`git diff --check` 通过；未进行游戏内验证。
+
 ## 2026-11-23 — 风暴中护目镜与夏季帽子来回震荡修复
 
 ### 现象

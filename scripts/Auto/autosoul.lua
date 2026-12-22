@@ -26,6 +26,7 @@ local InventoryUtil = require "util/inventoryutil"
 local ItemUtil = require "util/itemutil"
 local Say = require "util/say"
 local ActionUtil = require "util/actionutil"
+local ConfigUtil = require "util/configutil"
 
 -- =============================================
 -- 核心判定
@@ -77,7 +78,7 @@ local function CanSoulJump(player)
     if PlayerUtil:HasTag(player, "soulstealer") then
         return GetSoulCount(player) > 0
     end
-    local api = MOD_EQUIPMENT_CONTROL.automedal_api
+    local api = ConfigUtil:GetAutoMedalAPI()
     if api and api.FindMedal and api.GetMedalsByPlayerTag then
         local prefabs = api.GetMedalsByPlayerTag("medal_blinker")
         return prefabs ~= nil and api.FindMedal(prefabs) ~= nil

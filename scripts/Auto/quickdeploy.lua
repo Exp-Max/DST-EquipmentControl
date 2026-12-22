@@ -1,6 +1,7 @@
 local ItemUtil = require "util/itemutil"
 local InventoryUtil = require "util/inventoryutil"
 local ActionUtil = require "util/actionutil"
+local ConfigUtil = require "util/configutil"
 local quickDeployEnabled = GetModConfigData("QUICK_ACTION_QUICK_DEPLOY")
 
 if quickDeployEnabled then
@@ -16,7 +17,8 @@ if quickDeployEnabled then
 
     --
     -- 手持可部署物品点击世界 → 远距离部署，将 DEPLOY 替换为 DEPLOY_FLOATING 突破距离限制。
-    -- 手持时走官方 placer 预览，无需 EC 介入；右键路径已被下方 RPC 拦截绕过，不会进入此钩子。
+    -- 手持时走官方 placer 预览，无需 EC 介入；物品栏格子右键已被下方 RPC 拦截绕过，
+    -- 不走这里；手持右键世界仍会进入本钩子。
     --
     local PlayerController = require "components/playercontroller"
     local OldDoAction = PlayerController.DoAction
@@ -42,8 +44,7 @@ if quickDeployEnabled then
     --
 
     local function GetAutoMedalAPI()
-        local mec = GLOBAL.MOD_EQUIPMENT_CONTROL
-        return mec and mec.automedal_api or nil
+        return ConfigUtil:GetAutoMedalAPI()
     end
 
     -- 受限部署物 → 所需勋章组；非受限部署物或无对应勋章返回 nil（视为前置不满足）
@@ -52,7 +53,7 @@ if quickDeployEnabled then
         if api == nil then return nil end
         -- 必须按"标签名→hash"比较，不能直接比字符串（net_hash 读出来是数字）
         if ItemUtil:IsDeployRestrictedTo(item, "handyperson") then
-            local final = api.GetFinalPrefab("handy_certificate")
+            local final = api.GetGroup("handyMedal.final")[1]
             return final ~= nil and { final } or nil
         elseif ItemUtil:IsDeployRestrictedTo(item, "masterchef") then
             -- 按"具备 masterchef 标签"派生（只有大厨/主厨），**不能用整组**：

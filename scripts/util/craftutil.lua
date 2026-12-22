@@ -19,19 +19,19 @@ end
 
 local function GetBuilder()
     return ThePlayer
-       and ThePlayer.replica.builder
+        and ThePlayer.replica.builder
 end
 
 function CraftUtil:CanCraft(recipename)
     local builder = GetBuilder()
     return builder
-       and builder:HasIngredients(GetValidRecipe(recipename))
+        and builder:HasIngredients(GetValidRecipe(recipename))
 end
 
 function CraftUtil:KnowsRecipe(recipename)
     local builder = GetBuilder()
     return builder
-       and builder:KnowsRecipe(recipename)
+        and builder:KnowsRecipe(recipename)
 end
 
 function CraftUtil:Craft(recipe, skin)

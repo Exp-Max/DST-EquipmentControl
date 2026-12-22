@@ -14,7 +14,8 @@
 --     GetLeftClickActions / GetRightClickActions → RegisterClickActionsFilter（在选择 actions[1] 前过滤）。
 --     DoGetMouseActions 汇总世界左右键动作 → RegisterMouseActionModifier（改写最终左右键动作）。
 --   PlayerController: OnLeftClick / OnRightClick → RegisterLeftClickHandler / RegisterRightClickHandler。
---     DoAction → RegisterDoActionInterceptor；空格/动作键走 GetActionButtonAction → DoActionButton，绕过 DoAction。
+--     DoAction → RegisterDoActionInterceptor；DoActionButton → RegisterActionButtonHandler；
+--     GetAttackTarget → RegisterAttackTargetHandler。动作键绕过 DoAction。
 --     客户端点击 RPC 由 DoAction 回调发出；SendRPCToServer(LeftClick/RightClick) → RegisterClickRPCHandler / 动作屏蔽器。
 --   物品栏格子: InvSlot:UseItem / Inspect → replica.inventory:UseItemFromInvTile / InspectItemFromInvTile → RegisterInventoryItemHandler。
 --   实体悬停: TheInput 推送 mouseover / mouseout；RegisterHoverHandler 监听事件，PushHoverChange 供改写悬停目标时复用。
@@ -165,7 +166,7 @@ function ActionUtil:GetLastActionId()
 end
 
 -- =============================================
--- [3] USEITEM 可用性判定
+-- [3] 动作可用性判定（USEITEM / SCENE）
 -- 用桩 doer 复用官方已注册的 component action，不硬编码目标条件。
 -- =============================================
 
@@ -201,6 +202,25 @@ function ActionUtil:AcceptsUseItemAction(item, target, action_id)
     return false
 end
 
+--- 判定"目标能否接受指定 SCENE 动作（右键）"。
+--- 与 AcceptsUseItemAction 同构：STUB_DOER 的 HasTag 恒真，补上"戴勋章后才有的能力标签"
+--- （如 masterchef）；容器可开/能否拆等条件仍由官方 component action 裁决，
+--- 容器非空/烹饪中等最终限制由服务端 ACTION.fn 再判。
+--- @param action_id string|Action
+function ActionUtil:AcceptsSceneAction(target, action_id)
+    local action = type(action_id) == "string" and ACTIONS[action_id] or action_id
+    if not (target and action) or target.CollectActions == nil then return false end
+
+    local actions = {}
+    local ok = pcall(target.CollectActions, target, "SCENE", STUB_DOER, actions, true)
+    if not ok then return false end
+
+    for _, a in ipairs(actions) do
+        if a == action then return true end
+    end
+    return false
+end
+
 -- =============================================
 -- [4] 注册中心 & 通用分发
 -- 实例处理器挂在 registries（弱键，inst 回收即释放）；全局处理器各通道一个普通表。
@@ -209,7 +229,8 @@ end
 
 local CHANNELS = {
     "lmb", "rmb", "invitem", "invactions", "useitemactions",
-    "mouse", "clickactions", "snap", "doaction", "blockers", "hover", "input",
+    "mouse", "clickactions", "snap", "doaction", "actionbutton", "attacktarget",
+    "blockers", "hover", "input",
 }
 
 local registries = setmetatable({}, { __mode = "k" })
@@ -580,19 +601,51 @@ end
 -- 空格 / CONTROL_ACTION：DoActionButton 直接 locomotor:PushAction（主机）
 -- 或 RemoteActionButton（客机），不经过 DoAction，必须单独安检。
 local function InstallActionButtonHooks(pc, inst)
-    if pc == nil or not HasAnyActionBlocker(inst) then return end
-    if pc._ec_actionbutton_hooked then return end
-    pc._ec_actionbutton_hooked = true
+    if pc == nil or inst == nil then return end
+    local reg = registries[inst]
 
-    local _GetActionButtonAction = pc.GetActionButtonAction
-    pc.GetActionButtonAction = function(self, force_target, ...)
-        local act = _GetActionButtonAction(self, force_target, ...)
-        if act ~= nil and RunActionBlockers(inst, self, {
-            source = "button", buffaction = act,
-        }) then
-            return nil
+    if HasAnyActionBlocker(inst) and not pc._ec_actionbutton_hooked then
+        pc._ec_actionbutton_hooked = true
+
+        local _GetActionButtonAction = pc.GetActionButtonAction
+        pc.GetActionButtonAction = function(self, force_target, ...)
+            local act = _GetActionButtonAction(self, force_target, ...)
+            if act ~= nil and RunActionBlockers(inst, self, {
+                source = "button", buffaction = act,
+            }) then
+                return nil
+            end
+            return act
         end
-        return act
+    end
+
+    if reg ~= nil and #reg.actionbutton > 0 and not pc._ec_actionbutton_handlers_hooked then
+        pc._ec_actionbutton_handlers_hooked = true
+
+        local _DoActionButton = pc.DoActionButton
+        pc.DoActionButton = function(self, ...)
+            local buffaction = self:GetActionButtonAction()
+            for _, h in ipairs(reg.actionbutton) do
+                h.fn(self, buffaction, ...)
+            end
+            return _DoActionButton(self, ...)
+        end
+    end
+end
+
+local function InstallAttackTargetHooks(pc, inst)
+    if pc == nil or inst == nil then return end
+    local reg = registries[inst]
+    if reg == nil or #reg.attacktarget == 0 or pc._ec_attacktarget_hooked then return end
+    pc._ec_attacktarget_hooked = true
+
+    local _GetAttackTarget = pc.GetAttackTarget
+    pc.GetAttackTarget = function(self, ...)
+        local target = _GetAttackTarget(self, ...)
+        for _, h in ipairs(reg.attacktarget) do
+            h.fn(self, target, ...)
+        end
+        return target
     end
 end
 
@@ -963,6 +1016,22 @@ function ActionUtil:RegisterDoActionInterceptor(inst, priority, fn)
     RequireInstance(inst, "RegisterDoActionInterceptor")
     InsertSorted(GetRegistry(inst).doaction, priority, fn)
     InstallDoActionHooks(inst.components and inst.components.playercontroller, inst)
+end
+
+--- 在动作键实际执行前观察其 BufferedAction，不更改原生动作键分发。
+--- @param fn function(pc, buffaction, ...)
+function ActionUtil:RegisterActionButtonHandler(inst, priority, fn)
+    RequireInstance(inst, "RegisterActionButtonHandler")
+    InsertSorted(GetRegistry(inst).actionbutton, priority, fn)
+    InstallActionButtonHooks(inst.components and inst.components.playercontroller, inst)
+end
+
+--- 在 GetAttackTarget 返回后观察选中的目标，不更改原生返回值。
+--- @param fn function(pc, target, ...)
+function ActionUtil:RegisterAttackTargetHandler(inst, priority, fn)
+    RequireInstance(inst, "RegisterAttackTargetHandler")
+    InsertSorted(GetRegistry(inst).attacktarget, priority, fn)
+    InstallAttackTargetHooks(inst.components and inst.components.playercontroller, inst)
 end
 
 --- 覆盖绕过 DoAction 直接发点击 RPC 的模组（如动作队列 / 第三方中键技能）

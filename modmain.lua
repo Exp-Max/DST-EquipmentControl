@@ -29,7 +29,6 @@ local MOD_EQUIPMENT_CONTROL                = {}
         modimport("scripts/languages/english.lua")
     end
     MOD_EQUIPMENT_CONTROL.STRINGS        = STRINGS.EQUIPMENT_CONTROL
-    MOD_EQUIPMENT_CONTROL.SPAWNING       = false
     MOD_EQUIPMENT_CONTROL.PICKUP_FILTER  = {}
     GLOBAL.MOD_EQUIPMENT_CONTROL         = MOD_EQUIPMENT_CONTROL
     MOD_EQUIPMENT_CONTROL.MODROOT       = "../mods/" .. modname .. "/"
@@ -39,6 +38,7 @@ local MOD_EQUIPMENT_CONTROL                = {}
 -- （「每个分类独立的自动装备开关」，物品栏按钮条中键切换），默认值见 util/config.lua。
 -- 保存由 Config:Set 统一负责（变更时即时落盘一次），下方 playerdeactivated 仅作兜底。
 local Config = require("util/config")
+local CacheService = require("util/cacheservice")
 GLOBAL.PlayerUtil = require("util/playerutil")
 
 -- 技能树工具（原属 Exp_Max，统一收归 EC 通用工具层）：提供技能/标签/经验查询与回调系统。
@@ -79,14 +79,14 @@ local function EntityScriptPostConstruct(self)
     local OldUnregisterComponentActions = self.UnregisterComponentActions
 
     function self:RegisterComponentActions(...)
-        if MOD_EQUIPMENT_CONTROL.SPAWNING then
+        if CacheService:IsSpawning() then
             return
         end
         OldRegisterComponentActions(self, ...)
     end
 
     function self:UnregisterComponentActions(name, ...)
-        if not MOD_EQUIPMENT_CONTROL.SPAWNING or (self.modactioncomponents and self.modactioncomponents[name]) then
+        if not CacheService:IsSpawning() or (self.modactioncomponents and self.modactioncomponents[name]) then
             OldUnregisterComponentActions(self, name, ...)
         end
     end

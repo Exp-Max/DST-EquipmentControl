@@ -39,6 +39,7 @@ local CONFIG = MEC.CONFIG
 local GAU = require("util/gridalignutil")
 local ItemUtil = require("util/itemutil")
 local PlayerUtil = require("util/playerutil")
+local ConfigUtil = require("util/configutil")
 MEC.GridAlignUtil = GAU   -- 挂到 MOD_EQUIPMENT_CONTROL，供其它模块复用
 
 -- 锄地网格档位（互斥）：0=关 / 1=2x2 / 2=3x3 / 3=4x4 / 4=六边形。
@@ -742,7 +743,7 @@ end
 -- automedal 注入手持种子右键栽种动作时置位的种植网格标记。
 -- 校验 active GUID，确保种子仍在手上；松手/换物后立即失效，避免网格残留。
 local function GetPlantGridPoint()
-    local mark = MEC._ec_plant_grid_point
+    local mark = ConfigUtil:GetPlantGridPoint()
     if mark == nil then return nil end
     local player = G.ThePlayer
     if player == nil or player.replica == nil or player.replica.inventory == nil then return nil end

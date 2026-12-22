@@ -1652,12 +1652,14 @@ end
 -- Util.AddCommonInterruptFn 打断中心，属移植不全，这里补上并统一收在 PlayerUtil。
 --
 -- 用法：需要被打断的模块自行 AddInterruptFn(自己的 Stop 函数)；
---       玩家按移动键 / 攻击键时统一调用所有注册的 Stop。
+--       玩家按攻击键 / 点击非 HUD 区域时统一调用所有注册的 Stop。
 -- 注意：只给"玩家主动触发的连续动作"注册；被动循环（autolight/autoamulet/autohelm 等）
 --       不应被移动打断，故用注册制而非全局一刀切。
 -- 关于"点击非 HUD 区域"：它本质是下发移动指令，但走的是 playercontroller 的
 --       PRIMARY/SECONDARY 而非移动键，所以在同一个钩子里一并纳入；
 --       鼠标停在 HUD 上时不打断，否则点击物品栏会打断自己刚发起的动作。
+-- 关于 WASD 移动键：官方不把它当 oncontrol 派发（见 actionutil.lua:1087），
+--       本钩子收不到；需要被走路打断的模块走 actionutil 的 RegisterMoveKeyHandler。
 -- =============================================
 
 local _interrupt_fns = {}
@@ -1692,11 +1694,9 @@ function PlayerUtil:_InstallInterruptHook(player)
     if pc == nil or pc._eq_interrupt then return end
     pc._eq_interrupt = true
 
+    -- WASD 不走 oncontrol（官方在 OnUpdate 里用 IsControlPressed 轮询），这里只留攻击键；
+    -- 移动键打断统一由 actionutil 的 movekey 通道提供。
     local interrupt_controls = {
-        [CONTROL_MOVE_UP] = true,
-        [CONTROL_MOVE_DOWN] = true,
-        [CONTROL_MOVE_LEFT] = true,
-        [CONTROL_MOVE_RIGHT] = true,
         [CONTROL_ATTACK] = true,
     }
     -- 鼠标左右键：仅在鼠标不在 HUD 上时打断（点空地=移动指令）

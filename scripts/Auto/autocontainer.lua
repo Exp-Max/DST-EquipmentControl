@@ -1032,21 +1032,30 @@ local State = {
     -- 功能开关（Init 填充）：快速移动 = 批量转移；快速丢弃 = Shift+双击物品栏/容器
     batch_enabled = false,
     drop_enabled  = false,
-    -- 双击检测
-    mv_time   = 0, mv_slot = nil, mv_item = nil,
-    dr_time   = 0, dr_slot = nil, dr_item = nil,
+    -- 连击链（左键批量 / 右键丢弃）：base 固定为首击物品，后续槽位可能已空
+    mv_chain = { time = 0, slot = nil, base = nil, count = 0 },
+    dr_chain = { time = 0, slot = nil, base = nil, count = 0 },
     -- 追踪
     go_to     = nil,  -- go_to_container
     drop_th   = nil,
 }
 
--- 双击窗口
+-- 连击窗口（双击/三击共用）
 local DOUBLE_CLICK_WINDOW = 0.4
 
-local function IsDoubleClick(last_time, last_slot, last_item, slot)
-    return GetTime() - last_time < DOUBLE_CLICK_WINDOW
-       and last_slot == slot
-       and last_item
+-- 返回本次连击数（1/2/3）。同槽且在窗口内累加，第 3 击起封顶为 3。
+-- base 始终保留首击物品引用：第 1 击后物品可能已被官方移走，当前槽的 item 不可靠。
+local function UpdateClickChain(chain, slot, item)
+    local now = GetTime()
+    if chain.slot == slot and chain.base ~= nil and now - chain.time < DOUBLE_CLICK_WINDOW then
+        chain.count = math.min(chain.count + 1, 3)
+    else
+        chain.count = 1
+        chain.base = item
+    end
+    chain.time = now
+    chain.slot = slot
+    return chain.count
 end
 
 local function StopDrop()
@@ -1057,8 +1066,8 @@ local function StopDrop()
 end
 
 -- 注册到打断中心：玩家按攻击键/点击非 HUD 区域（移动指令）时停掉连续丢弃。
--- 注意：纯"走路移动"的打断改为在 StartQuickDrop 循环内用 PlayerUtil:IsMoving() 状态轮询
---       （见下方循环），以覆盖手柄/被推走等未走移动键的实际情况，比输入事件打断更稳。
+-- 注意：WASD 走路不走 oncontrol，打断中心收不到；改由 actionutil 的 movekey 通道注册
+--       （见 InitQuickMove），玩家按下移动键时同样停掉连续丢弃。
 PlayerUtil:AddInterruptFn(StopDrop)
 
 -- =========================================================================
@@ -1093,32 +1102,37 @@ AddClassPostConstruct("widgets/invslot", function(self)
         if not State.enabled or not down then
             return orig(self, control, down)
         end
+        -- Ctrl+Shift 是官方半堆快速移动，整条链交给官方，EC 不介入
+        if TheInput:IsControlPressed(CONTROL_FORCE_STACK) then
+            return orig(self, control, down)
+        end
         if not TheInput:IsControlPressed(CONTROL_FORCE_TRADE) then
             return orig(self, control, down)
         end
 
         local item = self.tile and self.tile.item
+        local src = self.container or InventoryUtil:GetInventory()
 
-        -- Shift+右键: 快速丢弃
+        -- Shift+右键: 单击丢单件 / 双击连续丢同 prefab / 三击连续丢同类
         if control == CONTROL_SECONDARY then
-            local prev = State.dr_item
-            local is_double = IsDoubleClick(State.dr_time, State.dr_slot, prev, self)
-            State.dr_time = GetTime(); State.dr_slot = self; State.dr_item = item
+            local chain = State.dr_chain
+            local count = UpdateClickChain(chain, self, item)
+            local base = chain.base
 
             if item then
                 InventoryUtil:DropItemFromInvTile(item, false)
             end
-            if is_double and prev then
-                State.StartQuickDrop(prev, self.container or InventoryUtil:GetInventory())
+            if (count == 2 or count == 3) and base then
+                State.StartQuickDrop(base, self.container or InventoryUtil:GetInventory(), count == 3)
             end
             return true
         end
 
-        -- Shift+双击左键: 批量转移（仅快速移动开启时）
+        -- Shift+左键: 单击官方 / 双击批量同 prefab / 三击批量同类（仅快速移动开启时）
         if control == CONTROL_ACCEPT and State.batch_enabled then
-            local prev = State.mv_item
-            local is_double = IsDoubleClick(State.mv_time, State.mv_slot, prev, self)
-            State.mv_time = GetTime(); State.mv_slot = self; State.mv_item = item
+            local chain = State.mv_chain
+            local count = UpdateClickChain(chain, self, item)
+            local base = chain.base
 
             -- 懒包装容器 replica（Init 前已存在的容器实体）
             if self.container and not self.container._eq_qm then
@@ -1127,8 +1141,7 @@ AddClassPostConstruct("widgets/invslot", function(self)
 
             local ret = orig(self, control, down)
 
-            if is_double and prev then
-                local src = self.container or InventoryUtil:GetInventory()
+            if (count == 2 or count == 3) and base then
                 local target = State.go_to
                 if not (target and target:IsValid()) then
                     -- 回退：源是容器→目标玩家，源是玩家→第一个打开容器
@@ -1137,7 +1150,7 @@ AddClassPostConstruct("widgets/invslot", function(self)
                         or State.go_to
                         or State.FirstOpenContainer()
                 end
-                State.StartBatchMove(prev, src, target)
+                State.StartBatchMove(base, src, target, count == 3)
             end
             return ret
         end
@@ -1159,6 +1172,10 @@ local function InitQuickMove()
 
     -- 中断（连续丢弃：库存 / 容器共用一个 drop_th）
     ThePlayer:ListenForEvent("newactiveitem", StopDrop)
+    -- WASD 走路不走 oncontrol，打断中心收不到；走 actionutil 的 movekey 通道。
+    ActionUtil:RegisterMoveKeyHandler(ThePlayer, 0, function()
+        StopDrop()
+    end)
 
     local inv = InventoryUtil:GetInventory()
 
@@ -1175,22 +1192,27 @@ local function InitQuickMove()
         return result
     end
 
-    -- ===== 快速丢弃（Shift+右键双击物品栏/容器，对应原 repeatdrop.lua 已并入本模块） =====
-    function State.StartQuickDrop(src_item, src_container)
+    -- ===== 快速丢弃（Shift+右键双击同 prefab / 三击同类） =====
+    -- same_kind=false 按同 prefab，true 按归并组 + 分类谓词
+    local function IsDropMatch(v, src_item, same_kind)
+        if not v or not src_item then return false end
+        if same_kind then
+            return ItemUtil:IsSameKind(v, src_item) or ItemUtil:IsSameCategory(v, src_item)
+        end
+        return v.prefab == src_item.prefab
+    end
+
+    function State.StartQuickDrop(src_item, src_container, same_kind)
         StopDrop()
         local containers = BuildContainers(src_container)
 
         State.drop_th = ThePlayer:StartThread(function()
             while ThePlayer:IsValid() do
-                -- 玩家自主移动 → 打断连续丢弃。用 PlayerUtil:IsMoving() 状态轮询
-                -- （sg:HasStateTag("moving") ‖ wantstomoveforward），比纯输入事件打断更稳：
-                -- 覆盖手柄/被推走等未走按键的实际情况。攻击/点非 HUD 的停止仍由 AddInterruptFn 负责。
-                if PlayerUtil:IsMoving() then break end
                 local found
                 for _, c in ipairs(containers) do
                     if c and type(c.GetItems) == "function" then
                         for _, v in pairs(c:GetItems()) do
-                            if v and ItemUtil:IsSameKind(v, src_item) then
+                            if IsDropMatch(v, src_item, same_kind) then
                                 inv:DropItemFromInvTile(v, false)
                                 found = true; break
                             end
@@ -1200,7 +1222,7 @@ local function InitQuickMove()
                 end
                 if not found then
                     local a = inv:GetActiveItem()
-                    if a and ItemUtil:IsSameKind(a, src_item) then
+                    if IsDropMatch(a, src_item, same_kind) then
                         inv:DropItemFromInvTile(a, false)
                         found = true
                     end
@@ -1246,8 +1268,17 @@ local function InitQuickMove()
         return bp and bp.inst or ThePlayer
     end
 
-    -- ===== 批量转移 =====
-    function State.StartBatchMove(src_item, src_container, target)
+    -- ===== 批量转移（双击同 prefab / 三击同类） =====
+    -- same_kind=false 按同 prefab，true 按归并组 + 分类谓词
+    local function IsMoveMatch(v, src_item, same_kind)
+        if not v or not src_item then return false end
+        if same_kind then
+            return ItemUtil:IsSameKind(v, src_item) or ItemUtil:IsSameCategory(v, src_item)
+        end
+        return v.prefab == src_item.prefab
+    end
+
+    function State.StartBatchMove(src_item, src_container, target, same_kind)
         StopDrop()
         local dst = target
             or (src_container and src_container.inst ~= ThePlayer) and ThePlayer
@@ -1258,7 +1289,7 @@ local function InitQuickMove()
         for _, c in ipairs(BuildContainers(src_container)) do
             if c and type(c.GetItems) == "function" then
                 for slot, v in pairs(c:GetItems()) do
-                    if v and ItemUtil:IsSameKind(v, src_item) then
+                    if IsMoveMatch(v, src_item, same_kind) then
                         SendMoveRPC(slot, c, dst)
                     end
                 end

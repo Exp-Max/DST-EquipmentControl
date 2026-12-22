@@ -3,6 +3,7 @@
 
 local CacheService = require "util/cacheservice"
 local InventoryUtil = require "util/inventoryutil"
+local cooking = require("cooking")
 
 local ItemUtil = {}
 
@@ -455,6 +456,53 @@ function ItemUtil:GetWalkspeedMult(item)
     return 0
 end
 
+-- 蔬菜本体 / 烤制蔬菜分开算：VEGGIES 表的 key 是本体 prefab，<key>_cooked 是烤制。
+function ItemUtil:IsVegetable(item)
+    if VEGGIES == nil then return false end
+    local prefab = item and item.prefab
+    return prefab ~= nil and VEGGIES[prefab] ~= nil
+end
+
+function ItemUtil:IsCookedVegetable(item)
+    if VEGGIES == nil then return false end
+    local prefab = item and item.prefab
+    if not prefab or not prefab:find("_cooked$") then return false end
+    return VEGGIES[prefab:sub(1, -8)] ~= nil
+end
+
+-- 种子："seeds" 本身 + VEGGIES 派生的 <name>_seeds
+function ItemUtil:IsSeed(item)
+    local prefab = item and item.prefab
+    if prefab == nil then return false end
+    if prefab == "seeds" then return true end
+    if VEGGIES == nil or prefab:sub(-6) ~= "_seeds" then return false end
+    return VEGGIES[prefab:sub(1, -7)] ~= nil
+end
+
+-- 肉类：官方给各种肉打 meat tag（meats.lua:143 等），鱼也带此 tag，按口径不排除。
+function ItemUtil:IsMeat(item)
+    return self:HasTag(item, "meat")
+end
+
+-- 鱼：官方给可拾取鱼打 "fish" tag；水中未钓起的活体带 oceanfishable，不带 fish。
+function ItemUtil:IsFish(item)
+    return self:HasTag(item, "fish")
+end
+
+-- 水果：官方 cooking.ingredients 的 fruit tag 数值（cooking.lua:86-95）。
+-- 石榴/火龙果等同时是 VEGGIES 和 fruit，属官方数据重叠，接受。
+function ItemUtil:IsFruit(item)
+    local prefab = item and item.prefab
+    return prefab ~= nil and self:GetIngredientTagValue(prefab, "fruit") > 0
+end
+
+-- 锅料理：cooking.recipes.crockpot 以 recipe.name（=产物 prefab）为 key。
+function ItemUtil:IsCookedDish(item)
+    local prefab = item and item.prefab
+    local recipes = cooking.recipes.crockpot
+    return prefab ~= nil and recipes ~= nil and recipes[prefab] ~= nil
+end
+
 -- ===== DAMAGE =====
 
 local function GetHambatDamage(self, item)
@@ -695,6 +743,12 @@ end
 
 -- ===== WEAPONS =====
 
+-- 弹弓子弹：官方给所有弹药打 slingshotammo tag（slingshotammo.lua:1269）；
+-- 与 IsSlingshot 互补（后者明确排除弹药）。
+function ItemUtil:IsSlingshotAmmo(item)
+    return self:HasTag(item, "slingshotammo")
+end
+
 function ItemUtil:IsProjectile(item)
     local cachedItem = self:GetCachedItem(item)
     return cachedItem and (cachedItem.has.projectile
@@ -897,6 +951,14 @@ function ItemUtil:IsAmulet(item)
     if not item then return false end
     return item.prefab and item.prefab:find("amulet") ~= nil
 end
+-- ===== LEGION =====
+
+-- 棱镜模组异种种子：prefab 命名 seeds_<crop>_l（1392778117/scripts/prefabs/items_legion.lua:2114）。
+-- 该模组未在种子上打专用 tag（只有通用的 deployedplant/treeseed），只能用命名锚点。
+function ItemUtil:IsXeed(item)
+    local prefab = item and item.prefab
+    return prefab ~= nil and prefab:sub(1, 6) == "seeds_" and prefab:sub(-2) == "_l"
+end
 
 -- ===== MEDAL =====
 
@@ -905,6 +967,12 @@ function ItemUtil:IsMedal(item)
     return item:HasTag("medal")
         or item:HasTag("multivariate_certificate")
         or (EQUIPSLOTS and EQUIPSLOTS.MEDAL and self:GetEquipSlot(item) == EQUIPSLOTS.MEDAL)
+end
+
+-- 勋章模组接穗：勋章模组给接穗打 graftingscion tag
+-- （1909182187/scripts/prefabs/medal_fruit_tree.lua:375）。
+function ItemUtil:IsGraftingScion(item)
+    return self:HasTag(item, "graftingscion")
 end
 
 -- ===== OTHER =====
@@ -1339,6 +1407,35 @@ function ItemUtil:IsFrozen(inst)
             or inst.AnimState:IsCurrentAnimation("frozen_loop_pst"))
 end
 
+-- 矿石：官方静态 prefab 清单（prefablist.lua 核对）。
+local ORE_PREFABS = {
+    rocks = true, flint = true, goldnugget = true, nitre = true,
+    marblebean = true, cutstone = true, thulecite = true, thulecite_pieces = true,
+    moonrocknugget = true, moonrock_pieces = true, saltrock = true,
+}
+function ItemUtil:IsOre(item)
+    local prefab = item and item.prefab
+    return prefab ~= nil and ORE_PREFABS[prefab] == true
+end
+
+-- 草图 / 钓具草图 / 蓝图：官方 tag 分别为 sketch / tacklesketch；blueprint 无 tag 只能认 prefab。
+function ItemUtil:IsSketch(item)
+    return self:HasTag(item, "sketch")
+end
+
+function ItemUtil:IsTackleSketch(item)
+    return self:HasTag(item, "tacklesketch")
+end
+
+function ItemUtil:IsBlueprint(item)
+    return (item and item.prefab) == "blueprint"
+end
+
+-- 浮漂：官方给钓具浮漂打 oceanfishing_bobber tag（oceanfishingbobber.lua:260）。
+function ItemUtil:IsFishingBobber(item)
+    return self:HasTag(item, "oceanfishing_bobber")
+end
+
 -- =============================================
 -- 同类归并（morph）：把"同类但 prefab 不同"的物品视为同一类
 -- ---------------------------------------------
@@ -1374,13 +1471,21 @@ end
 local MORPH_PRESETS = {
     spores = { "spore_tall", "spore_medium", "spore_small" },
     recipe_papers = { "blueprint", "sketch", "tacklesketch" },  -- 三者 tag 各不相同，无共用
-    trees = { "evergreen", "evergreen_sparse", "deciduoustree", "twiggytree" },  -- "tree" 出现于 20 个文件，过泛
+    -- 官方 evergreens.lua / deciduoustrees.lua 注册的立木生长阶段（不含 _burnt/_stump）；
+    -- "tree" 出现于 20 个文件，过泛 → 用清单
+    trees = {
+        "evergreen", "evergreen_short", "evergreen_normal", "evergreen_tall",
+        "evergreen_sparse", "evergreen_sparse_short", "evergreen_sparse_normal", "evergreen_sparse_tall",
+        "twiggytree", "twiggy_short", "twiggy_normal", "twiggy_tall", "twiggy_old",
+        "deciduoustree", "deciduoustree_short", "deciduoustree_normal", "deciduoustree_tall",
+    },
     -- chessjunk1/2/3 已改由 MORPH_TAGS 的 "chess" tag 覆盖，此处不再列清单
     -- "statue" 会并进大理石雕像/格罗姆雕像等 12 类，过泛 → 用清单
     ancient_statues = { "ruins_statue_head", "ruins_statue_head_nogem",
                         "ruins_statue_mage", "ruins_statue_mage_nogem" },
-    -- 船碎片只有 "wet"（并进一切湿物）→ 用清单
-    boat_fragments = { "boatfragment03", "boatfragment04", "boatfragment05" },
+    -- 船碎片只有 "wet"（并进一切湿物）→ 用清单；官方 boatfragments.lua 注册 01~05
+    boat_fragments = { "boatfragment01", "boatfragment02", "boatfragment03",
+                        "boatfragment04", "boatfragment05" },
     -- 石笋只有 "boulder"（并进岩石等 11 类）→ 用清单
     stalagmite = { "stalagmite", "stalagmite_full", "stalagmite_med", "stalagmite_low" },
     stalagmite_tall = { "stalagmite_tall", "stalagmite_tall_full",
@@ -1541,8 +1646,6 @@ end
 -- AddIngredientValues / AddCookerRecipe 动态改写（甚至直接覆盖 recipe.test）。
 -- 这里只放查询与分类函数，不复制一份官方数据表，避免与启用模组失配。
 
-local cooking = require("cooking")
-
 -- cooking.lua 的 prefab->ingredient 别名表是 local，这里镜像官方三条例外
 ItemUtil.COOKING_ALIASES = {
     cookedsmallmeat   = "smallmeat_cooked",
@@ -1615,6 +1718,41 @@ function ItemUtil:IsSpice(prefab)
     end
     for _, recipe in pairs(recipes) do
         if recipe.spice ~= nil and string.lower(recipe.spice) == prefab then
+            return true
+        end
+    end
+    return false
+end
+
+-- 调味粉适配：IsSpice 收 prefab 字符串，三击链传的是物品实例，这里做转换。
+function ItemUtil:IsSpiceItem(item)
+    return item ~= nil and self:IsSpice(item.prefab)
+end
+
+-- ===========================================================================
+-- ===== SAME CATEGORY（三击同类归并谓词）=====
+-- 三击批量转移/丢弃用：任一谓词同时命中 a、b 即视为同类。
+-- 各分类谓词按类别放在上方对应分区（FOOD / WEAPONS / OTHER / COOKING）。
+-- 全部走官方 tag / 表 / 静态清单，客户端可见，不猜魔法数。
+-- ===========================================================================
+
+-- 三击同类配对：任一分类谓词同时命中 a、b 即同类。
+-- 大口径（IsTool / IsWeapon / IsArmor 等）已收；双击同 prefab + 三击同类已足够细，
+-- 不再叠细分谓词造成重复——细分谓词仍是独立能力，供其它模块按需调用。
+local CATEGORY_CHECKS = {
+    "IsTool", "IsWeapon", "IsArmorHat", "IsArmorBody",
+    "IsClothingHat", "IsClothingBody", "IsGoggle", "IsRainGear", "IsBackpack",
+    "IsBook", "IsStaff", "IsAmulet", "IsMedal", "IsSlingshot", "IsSlingshotAmmo",
+    "IsVegetable", "IsCookedVegetable", "IsSeed", "IsOre", "IsCookedDish",
+    "IsFish", "IsMeat", "IsFruit", "IsSketch", "IsTackleSketch",
+    "IsBlueprint", "IsFishingBobber", "IsSpiceItem",
+    "IsGraftingScion", "IsXeed",
+}
+function ItemUtil:IsSameCategory(a, b)
+    if not a or not b then return false end
+    for _, name in ipairs(CATEGORY_CHECKS) do
+        local check = self[name]
+        if check and check(self, a) and check(self, b) then
             return true
         end
     end

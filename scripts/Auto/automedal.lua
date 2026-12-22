@@ -166,7 +166,6 @@ local _craft_builder_pending = nil
 local medal_priority = {}
 local medal_groups = {}
 local prefab_to_grouptag = {}
-local final_prefab_by_grouptag = {}  -- 从本地 MEDAL 派生的终档查表
 
 -- =============================================
 -- 从本地 MEDAL 表构建勋章分组（数据全在本表，加载期一次构建完成）
@@ -189,7 +188,6 @@ local function BuildMedalGroups()
                 medal_groups[name] = { name }
                 prefab_to_grouptag[name] = name
                 medal_priority[name] = 3
-                final_prefab_by_grouptag[name] = name
             end
         else
             -- 勋章组：entry 形如 { tier = { prefab = taglist }, ... }，档位表的键就是 prefab
@@ -202,9 +200,6 @@ local function BuildMedalGroups()
                             prefab_to_grouptag[prefab] = name
                             local is_final = FINAL_TIERS[tier] == true
                             medal_priority[prefab] = is_final and 3 or 1
-                            if is_final then
-                                final_prefab_by_grouptag[name] = prefab
-                            end
                         end
                     end
                 end
@@ -232,11 +227,6 @@ do
         end
     end
     visit(MEDAL)
-end
-
--- 组内 isfinal 勋章 prefab：查表
-local function GetFinalPrefab(grouptag)
-    return final_prefab_by_grouptag[grouptag]
 end
 
 -- ============================================================
@@ -435,14 +425,31 @@ end
 
 -- 从grouptag获取prefab列表（分组表加载期已从 MEDAL 构建完毕）
 local function GetGroup(grouptag)
-    if type(grouptag) ~= "table" then return medal_groups[grouptag] or {} end
-    local result = {}
-    for _, gt in ipairs(grouptag) do
-        for _, prefab in ipairs(GetGroup(gt)) do
-            result[#result + 1] = prefab
+    if type(grouptag) == "table" then
+        local result = {}
+        for _, gt in ipairs(grouptag) do
+            for _, prefab in ipairs(GetGroup(gt)) do
+                result[#result + 1] = prefab
+            end
+        end
+        return result
+    end
+
+    if type(grouptag) == "string" then
+        -- 单档键（如 "chefMedal.final"）直接从 MEDAL 的组键/档位键读取。
+        local group, tier = string.match(grouptag, "^([^%.]+)%.([^%.]+)$")
+        if group ~= nil then
+            local tier_entry = MEDAL[group] and MEDAL[group][tier]
+            if type(tier_entry) == "table" then
+                for prefab in pairs(tier_entry) do
+                    return { prefab }
+                end
+            end
+            return {}
         end
     end
-    return result
+
+    return medal_groups[grouptag] or (prefab_to_grouptag[grouptag] and { grouptag } or {})
 end
 
 local function GetMedalsByPlayerTag(tag)
@@ -1005,7 +1012,6 @@ end
 -- （动作→勋章组映射、装备/查找勋章），避免两个模块重复维护勋章数据
 -- =============================================
 -- 导出自动勋章 ↔ 快速动作复用接口（动作→勋章组映射、装备/查找勋章），避免两个模块重复维护勋章数据
-local _mec = rawget(_G, "MOD_EQUIPMENT_CONTROL")
 
 -- 动作 → 所需勋章组的全部 prefab（与 BuildActionGroupMap 同源：MEDAL.actions 字段）
 -- 普通"动作触发切单勋章"就查这张表：动作要哪枚勋章、戴不戴由 AutoEquipMedal 裁决
@@ -1018,19 +1024,16 @@ local function GetMedalPrefabsForAction(action_id)
     return prefabs ~= nil and #prefabs > 0 and prefabs or nil
 end
 
-if _mec then
-    _mec.automedal_api = {
-        AutoEquipMedal = AutoEquipMedal,
-        FindMedal = FindMedal,
-        GetGroup = GetGroup,
-        -- 按"能力标签"派生勋章（如 masterchef/seasoningchef/expertchef）；
-        --   与 GetGroup（整组，含不带该标签的基础档）不同，要求动作真能做成就必须用它。
-        GetMedalsByPlayerTag = GetMedalsByPlayerTag,
-        GetMedalPrefabsForAction = GetMedalPrefabsForAction,
-        IsOriginSatisfied = IsOriginSatisfied,
-        GetFinalPrefab = GetFinalPrefab,
-    }
-end
+local automedal_api = {
+    AutoEquipMedal = AutoEquipMedal,
+    FindMedal = FindMedal,
+    GetGroup = GetGroup,
+    -- 按"能力标签"派生勋章（如 masterchef/seasoningchef/expertchef）；
+    --   与 GetGroup（整组，含不带该标签的基础档）不同，要求动作真能做成就必须用它。
+    GetMedalsByPlayerTag = GetMedalsByPlayerTag,
+    GetMedalPrefabsForAction = GetMedalPrefabsForAction,
+    IsOriginSatisfied = IsOriginSatisfied,
+}
 
 -- 制作菜单采用两次点击：第一次只切换/准备 builder_tag 勋章，第二次才制作。
 -- 返回 true 表示本次点击已被消费，制作菜单保持打开。
@@ -1066,8 +1069,9 @@ local function PrepareBuilderTagRecipe(owner, recipe)
     return equipped or false
 end
 
+local crafting_details_hook_installed = false
 local function InstallCraftingDetailsHook()
-    if GLOBAL.MOD_EQUIPMENT_CONTROL._automedal_crafting_details_hook then
+    if crafting_details_hook_installed then
         return
     end
 
@@ -1081,7 +1085,7 @@ local function InstallCraftingDetailsHook()
             return original(self, data, skin_name)
         end
     end)
-    GLOBAL.MOD_EQUIPMENT_CONTROL._automedal_crafting_details_hook = true
+    crafting_details_hook_installed = true
 end
 
 InstallCraftingDetailsHook()
@@ -1203,7 +1207,7 @@ end
 local function EquipCombo(prefabs, with_harvest, origin_only, protect_prefabs)
     if origin_only and not PlayerUtil:HasTag(ThePlayer, "has_origin_medal") then return end
 
-    -- 过滤 nil（GetFinalPrefab 可能拿不到终档）
+    -- 过滤 nil（终档键可能拿不到对应 prefab）
     local list = {}
     for _, pf in ipairs(prefabs or {}) do
         if pf ~= nil then list[#list + 1] = pf end
@@ -1241,9 +1245,8 @@ local function AutoEquipHandyCraftMedal(recipe, protect_prefabs)
     return AutoEquipMedal({ "handy_certificate", "handy_test_certificate" })
 end
 
-if _mec then
-    _mec.automedal_api.EquipCombo = EquipCombo
-end
+automedal_api.EquipCombo = EquipCombo
+ConfigUtil:SetAutoMedalAPI(automedal_api)
 
 -- 攻击链档位单一权威表：融合路径(StartAttackTierChain)与非融合(单勋章)路径共用
 -- 顺序即优先级：女武神 > 正义 > 噬魂 > 蜂王 > 暗影魔法(持方尖锏) > 浴火(本源+晶甲) > 触手 > 沉默 > 速度兜底
@@ -1370,7 +1373,7 @@ local function HandlePickAction(buffaction)
     -- 有融合箱走联动：虫木(bramble_resistant 免伤)+丰收(medal_fastpicker 快采)一起换入箱内；
     -- 无融合箱时勋章槽只能戴一枚，优先虫木免伤，无虫木才退而求其次切丰收快采
     if target:HasTag("thorny") then
-        local transplant = GetFinalPrefab("plantMedal")
+        local transplant = GetGroup("plantMedal.final")[1]
         local equipped_medal = GetEquippedMedal()
         local action_medals = {}
         if equipped_medal and ItemUtil:HasTag(equipped_medal, "multivariate_certificate") then
@@ -1422,7 +1425,7 @@ local function HandleHarvestAction(buffaction)
     -- 查当前佩戴的勋章（含融合箱内）再触发 HarvestFoodFn 记录料理/消耗耐久。
     if target:HasTags({"structure", "_container", "stewer"}) then
         SetActionContext(nil, nil)  -- 新动作到来即结束上一次 COOK 留下的主厨上下文，否则硬闸会挡住切丰收
-        local final_chef = GetFinalPrefab("chefMedal")
+        local final_chef = GetGroup("chefMedal.final")[1]
         if final_chef and (IsMedalActive({ final_chef }) or FindMedal({ final_chef })) then
             AutoEquipMedal("harvest_certificate")
         else
@@ -1551,9 +1554,9 @@ local function DevourStaffRule()
         local equipped = GetEquippedMedal()
         local target = b and b.target
         if equipped ~= nil and equipped.prefab == "origin_certificate" then
-            EquipCombo({ GetFinalPrefab("plantMedal"), "harvest_certificate" }, nil, true)
+            EquipCombo({ GetGroup("plantMedal.final")[1], "harvest_certificate" }, nil, true)
         elseif target ~= nil and (target:HasTag("thorny") or target:HasTag("waterplant")) and ItemUtil:HasTag(equipped, "multivariate_certificate") then
-            EquipCombo({ GetFinalPrefab("plantMedal"), "harvest_certificate" })
+            EquipCombo({ GetGroup("plantMedal.final")[1], "harvest_certificate" })
         else
             local prefabs = GetMedalPrefabsForAction("MEDALSTAFFDEVOUR")
             if prefabs then AutoEquipMedal(prefabs) end
@@ -1574,7 +1577,7 @@ local MEDAL_ACTION_RULES = {
     },
     CHEFFLAVOUR = {
         function(b)
-            local final_chef = GetFinalPrefab("chefMedal")
+            local final_chef = GetGroup("chefMedal.final")[1]
             if final_chef then AutoEquipMedal({final_chef}) end
         end,
     },
@@ -1584,7 +1587,7 @@ local MEDAL_ACTION_RULES = {
     -- （MEDAL.plantMedal.actions 含 PUT_IN_THE_SEEDS，整组会误戴初级虫木勋章）。
     PUT_IN_THE_SEEDS = {
         function(b)
-            local final_plant = GetFinalPrefab("plantMedal")
+            local final_plant = GetGroup("plantMedal.final")[1]
             if final_plant then AutoEquipMedal({final_plant}) end
         end,
     },
@@ -1664,7 +1667,7 @@ local MEDAL_ACTION_RULES = {
             -- Winona 工程物：官方给可部署物设的 deployable.restrictedtag="handyperson"
             -- 走 IsDeployRestrictedTo：deployrestrictedtag 是 net_hash，读出来是数字哈希
             if ItemUtil:IsDeployRestrictedTo(b.invobject, "handyperson") then
-                local hc = GetFinalPrefab("handyMedal")
+                local hc = GetGroup("handyMedal.final")[1]
                 if hc then AutoEquipMedal({hc}) end
             end
         end,
@@ -1760,9 +1763,6 @@ local function HandleAction(buffaction)
     end
 end
 
--- 降温/部署一律按能力标签(expertchef/masterchef)派生，不要用整组 GetGroup("chefMedal")：
--- 它含 test 档 cook_certificate，既不降温也部署不了便携厨具。
-
 -- 空白/融合勋章检测：装备传承勋章后拿取空白/融合勋章右键或悬停另一空白/融合勋章时切传承
 local function IsBlankOrFusion(item)
     if not item then return false end
@@ -1798,7 +1798,7 @@ local HOLD_ITEM_TARGET_CONFIG = {
         action = "MEDAL_GRINDING",
         matchfn = function(ent) return ent:HasTag("mastercookware") and not ent:HasTag("stewer") end,
         medals = function()
-            local final = GetFinalPrefab("chefMedal")
+            local final = GetGroup("chefMedal.final")[1]
             return final ~= nil and { final } or GetMedalsByPlayerTag("seasoningchef")
         end,
     },
@@ -1819,7 +1819,7 @@ local HOLD_ITEM_TARGET_CONFIG = {
         end,
         matchfn = function(ent) return ent ~= nil and (ent.prefab == "medal_fruit_tree_stump" or ent.TreeLevelUp ~= nil) end,
         medals = function()
-            local final = GetFinalPrefab("plantMedal")
+            local final = GetGroup("plantMedal.final")[1]
             return final ~= nil and { final } or nil
         end,
     },
@@ -2038,12 +2038,10 @@ local function Init(PlayerController, inst)
 
         end)
 
-        -- 1.3 钩子 DoAction（实例级）：拦截所有动作执行，包括排队论(ActionQueue)的 DoAction 调用
+        -- 1.3 DoAction 派发前处理：包括排队论(ActionQueue)直接调用的 DoAction
         -- 排队论(2873533916)在 actionqueuer:SendAction 中直接调用 playercontroller:DoAction(act)，
-        -- 不经过 OnControl/OnRightClick/PushAction，因此必须钩子实例级 DoAction
-        -- 使用实例级钩子而非类级，避免多玩家链式调用，且与其他实例钩子保持一致性
-        local _DoAction = pc.DoAction
-        pc.DoAction = function(self, buffaction, ...)
+        -- 不经过 OnControl/OnRightClick/PushAction，因此在 ActionUtil 的统一拦截器中处理。
+        ActionUtil:RegisterDoActionInterceptor(inst, 0, function(self, buffaction)
             if ActionUtil:IsValidBufferedAction(buffaction) then
                 -- 手持物 → 世界目标：在动作真正派发前先装备，再交回官方链路发动作。
                 -- 与读书切智慧同模式：装备 RPC 先于动作 RPC；主机端 equip action 先入队。
@@ -2063,17 +2061,13 @@ local function Init(PlayerController, inst)
                 end
                 HandleAction(buffaction)
             end
-            return _DoAction(self, buffaction, ...)
-        end
+        end)
     end
 
-    -- 1.5 钩子 DoActionButton：空格键触发勋章切换
-    local _DoActionButton = PlayerController.DoActionButton
-    function PlayerController:DoActionButton(...)
-        local buffaction = self:GetActionButtonAction()
+    -- 1.5 动作键触发勋章切换：DoActionButton 绕过 DoAction，由 ActionUtil 单独分发
+    ActionUtil:RegisterActionButtonHandler(inst, 0, function(self, buffaction)
         HandleAction(buffaction)
-        return _DoActionButton(self, ...)
-    end
+    end)
 
     -- 1.65 钩子 SendRPCToServer：拦截建造/制作 RPC + 拆礼物 RPC
     -- 参考勋章辅助(3643215504)的 RPC 拦截方案，builder.MakeRecipeFromMenu 钩子不可靠
@@ -2102,13 +2096,10 @@ local function Init(PlayerController, inst)
         return _SendRPCToServer(rpc, ...)
     end
 
-    -- 2. [薇格弗德]钩子 GetAttackTarget：标记动物，根据目标类型切换勋章
-    local _GetAttackTarget = PlayerController.GetAttackTarget
-    function PlayerController:GetAttackTarget(...)
-        local ent = _GetAttackTarget(self, ...)
+    -- 2. [薇格弗德]观察 GetAttackTarget 结果：标记动物并按目标类型切换勋章
+    ActionUtil:RegisterAttackTargetHandler(inst, 0, function(self, ent)
         HandleAttackTarget(ent, EQUIPSLOTS.MEDAL)
-        return ent
-    end
+    end)
 
     -- 3. 手持物品 → 鼠标悬停目标：悬停只注入动作提示（读书式），点击侧再戴勋章。
     ActionUtil:RegisterMouseActionModifier(inst, function(self, position, target, lmb, rmb)
