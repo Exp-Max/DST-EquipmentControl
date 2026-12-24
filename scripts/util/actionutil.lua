@@ -16,7 +16,7 @@
 --   PlayerController: OnLeftClick / OnRightClick → RegisterLeftClickHandler / RegisterRightClickHandler。
 --     DoAction → RegisterDoActionInterceptor；DoActionButton → RegisterActionButtonHandler；
 --     GetAttackTarget → RegisterAttackTargetHandler。动作键绕过 DoAction。
---     客户端点击 RPC 由 DoAction 回调发出；SendRPCToServer(LeftClick/RightClick) → RegisterClickRPCHandler / 动作屏蔽器。
+--     客户端点击 RPC 由 DoAction 回调发出；SendRPCToServer(LeftClick/RightClick/ActionButton/AttackButton) → RegisterClickRPCHandler / 动作屏蔽器 / 隔空强制。
 --   物品栏格子: InvSlot:UseItem / Inspect → replica.inventory:UseItemFromInvTile / InspectItemFromInvTile → RegisterInventoryItemHandler。
 --   实体悬停: TheInput 推送 mouseover / mouseout；RegisterHoverHandler 监听事件，PushHoverChange 供改写悬停目标时复用。
 --   跨入口策略: RegisterActionBlocker / BlockAction / IsActionBlockedFor 检查执行、动作键与点击 RPC；
@@ -438,9 +438,11 @@ end
 
 -- =============================================
 -- [7] 点击 RPC 派发（通道 E）
--- 覆盖客户端 SendRPCToServer(LeftClick/RightClick)：正式发往服务端前跑屏蔽器
--- （source="rpc"）与通知型处理器。主机端本地点击不走 RPC，由 DoAction 层覆盖；
--- 排队论没有独立派发路径（SendAction 主机端必调 DoAction，客机端必走 RPC），无需额外钩子。
+-- 覆盖客户端 SendRPCToServer(LeftClick/RightClick/ActionButton/AttackButton)：
+-- 正式发往服务端前跑屏蔽器（source="rpc"）与通知型处理器。
+-- 主机端本地点击不走 RPC，由 DoAction 层覆盖；排队论没有独立派发路径，无需额外钩子。
+-- 隔空强制：noforce=true（关预测）时先放行让服务端寻路，走近官方 rangecheckfn 阈值后
+-- 重发 forced RPC 原地执行；阈值全部取自动作对象，不硬编码距离。
 -- =============================================
 
 local clickRPCInstalled = false
@@ -464,36 +466,135 @@ end
 
 -- 官方动作与 mod 动作的 code 会撞号（mod action 的 code 是 mod 内序号），
 -- 必须按 RPC 带的 mod_name 分别查表，否则 code=25 会被 CHEFFLAVOUR 盖掉 BLINK。
-local function ResolveActionId(action_code, mod_name)
+local function ResolveActionObject(action_code, mod_name)
     if not action_code then return nil end
     if mod_name then
         local actions = MOD_ACTIONS_BY_ACTION_CODE[mod_name]
-        local action = actions and actions[action_code]
-        return action and action.id or nil
+        return actions and actions[action_code] or nil
     end
-    local action = ACTIONS_BY_ACTION_CODE[action_code]
+    return ACTIONS_BY_ACTION_CODE[action_code]
+end
+
+local function ResolveActionId(action_code, mod_name)
+    local action = ResolveActionObject(action_code, mod_name)
     return action and action.id or nil
+end
+
+-- 隔空强制的阈值一律问官方
+-- 普通 canforce 动作用 action.rangecheckfn（服务端 forced 分支用的同一个函数）；
+-- ATTACK 没有 rangecheckfn，用 replica.combat:CanHitTarget（官方武器射程公式）。
+local function CanForceNow(action, player, target)
+    if not IsLiveEntity(target) then return false end
+    if action == ACTIONS.ATTACK then
+        local combat = player.replica ~= nil and player.replica.combat or nil
+        return combat ~= nil and combat:CanHitTarget(target) == true
+    end
+    local check = action.rangecheckfn
+    if check == nil then return false end
+    local ok, result = pcall(check, player, target)
+    return ok and result == true
+end
+
+-- 各 RPC 参数位置（去掉 rpc code 后的 1-based 索引，对齐 networkclientrpc.lua 的 handler 签名）
+local forceRPCParams = nil
+local function GetForceRPCParams()
+    if forceRPCParams ~= nil then return forceRPCParams end
+    forceRPCParams = {
+        [RPC.LeftClick]    = { target = 4, force = 7, mod_name = 8, code = 1 },
+        [RPC.RightClick]   = { target = 4, force = 8, mod_name = 9, code = 1 },
+        [RPC.ActionButton] = { target = 2, force = 4, mod_name = 5, code = 1 },
+        [RPC.AttackButton] = { target = 1, force = 3, code = nil },
+    }
+    return forceRPCParams
+end
+
+local sendRPC_orig = nil
+local pendingForce = setmetatable({}, { __mode = "k" })
+local FORCE_PENDING_TIMEOUT = 10
+
+local function QueueRemoteForce(player, rpc, args, nargs, params, action, target)
+    pendingForce[player] = {
+        rpc = rpc, args = args, nargs = nargs, params = params, action = action, target = target,
+        deadline = GetTime() + FORCE_PENDING_TIMEOUT,
+    }
+end
+
+local function CheckRemoteForce(inst)
+    local p = pendingForce[inst]
+    if p == nil then return end
+    -- 官方 walk 状态就是它打断寻路的权威信号（playercontroller.lua:4316-4360）：
+    -- 玩家推了移动方向，官方 ClearBufferedAction + Stop，我们同帧清 pending，不补发。
+    local pc = inst.components and inst.components.playercontroller
+    if pc ~= nil and (pc.directwalking or pc.dragwalking or pc.predictwalking) then
+        pendingForce[inst] = nil
+        return
+    end
+    if not IsLiveEntity(p.target) or GetTime() > p.deadline then
+        pendingForce[inst] = nil
+        return
+    end
+    if not CanForceNow(p.action, inst, p.target) then return end
+    pendingForce[inst] = nil
+    local args = p.args
+    args[p.params.force] = false
+    sendRPC_orig(p.rpc, unpack_fn(args, 1, p.nargs))
+end
+
+local remoteForceMonitored = setmetatable({}, { __mode = "k" })
+local function InstallRemoteForceMonitor(pc, inst)
+    if remoteForceMonitored[inst] then return end
+    if pc == nil or type(pc.OnUpdate) ~= "function" then return end
+    remoteForceMonitored[inst] = true
+    local old_onupdate = pc.OnUpdate
+    pc.OnUpdate = function(self, dt, ...)
+        CheckRemoteForce(inst)
+        return old_onupdate(self, dt, ...)
+    end
 end
 
 local function InstallClickRPC()
     if clickRPCInstalled then return end
     clickRPCInstalled = true
     local _orig = SendRPCToServer
+    sendRPC_orig = _orig
+    local params_by_rpc = GetForceRPCParams()
     -- 写必须走 GLOBAL.*：mod 环境只挂了 __index 回退到 _G，没有 __newindex，
     -- 裸赋值只写到 mod 环境自己的表上，拦不到官方/其它 mod 的调用。
     GLOBAL.SendRPCToServer = function(rpc, ...)
+        local params = params_by_rpc[rpc]
+        if params == nil then return _orig(rpc, ...) end
+        local nargs = select("#", ...)
+        local args = { ... }
+        local player = ThePlayer
+        -- 新的实质点击（非「按键按下」空 RPC）取消上一次待触发，避免走位途中原地补发旧动作。
+        if args[1] ~= nil and player ~= nil then
+            pendingForce[player] = nil
+        end
         if rpc == RPC.LeftClick or rpc == RPC.RightClick then
-            local args = { ... }
             local is_right = rpc == RPC.RightClick
             local action_code = args[1]
-            local target = args[4]
-            local mod_name = args[is_right and 9 or 8]
+            local target = args[params.target]
+            local mod_name = args[params.mod_name]
             local action_id = ResolveActionId(action_code, mod_name)
             if action_code and DispatchClickHandlers(action_id, target, is_right) then
                 return
             end
         end
-        return _orig(rpc, ...)
+        -- 只在关预测（noforce=true）时介入；预测开启时服务端本就 forced，无需改写。
+        if args[params.force] == true then
+            local mod_name = params.mod_name and args[params.mod_name] or nil
+            local action_code = params.code and args[params.code] or ACTIONS.ATTACK.code
+            local action = ResolveActionObject(action_code, mod_name)
+            local target = args[params.target]
+            if action ~= nil and action.canforce and IsLiveEntity(target) and player ~= nil then
+                if CanForceNow(action, player, target) then
+                    args[params.force] = false
+                else
+                    QueueRemoteForce(player, rpc, args, nargs, params, action, target)
+                end
+            end
+        end
+        return _orig(rpc, unpack_fn(args, 1, nargs))
     end
 end
 
@@ -1251,9 +1352,8 @@ AddComponentPostInit("playercontroller", function(pc, inst)
     end
     InstallDoActionHooks(pc, inst)
     InstallActionButtonHooks(pc, inst)
-    if HasAnyActionBlocker(inst) then
-        InstallClickRPC()
-    end
+    InstallClickRPC()
+    InstallRemoteForceMonitor(pc, inst)
 end)
 
 AddComponentPostInit("playeractionpicker", function(pap, inst)

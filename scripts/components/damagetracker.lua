@@ -8,7 +8,7 @@ local ShowMeUtil = require("util/showmeutil")
 local InsightUtil = require("util/insightutil")
 ShowMeUtil.Init()  -- 确保 network listener 已注册（frontend 阶段会被跳过）
 -- 配置：HUD 实时开关（CONFIG）；总开关控制是否显示血条、子开关控制本地预测兜底
-local CONFIG = (MOD_EQUIPMENT_CONTROL ~= nil and MOD_EQUIPMENT_CONTROL.CONFIG) or {}
+local CONFIG = require("util/config").CONFIG
 
 -- 统一的跳字函数（colour 可选，默认纯红）
 local function ShowStatPopup(value, pos, colour)

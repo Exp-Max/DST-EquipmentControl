@@ -121,6 +121,52 @@ function InsightUtil.GetContainerCounts(inst)
     return counts
 end
 
+-- 箱子内容（finder 口径）：返回 (contents, exact=true)，含精确 stacksize。
+-- Insight 只在被请求时才刷新，故每次调用都礼貌地补一次请求（带限流/退避）。
+-- 无数据返回 nil。
+local REQUEST_GAP_OPEN = 5
+local REQUEST_GAP_CLOSED = 30
+local MAX_BLIND_TRIES = 3
+local _chest_requests = setmetatable({}, { __mode = "k" })
+
+local function CraftingMenuOpen()
+    local hud = ThePlayer ~= nil and ThePlayer.HUD or nil
+    return hud ~= nil and hud.IsCraftingOpen ~= nil and hud:IsCraftingOpen() == true
+end
+
+local function RequestChestInfo(inst, blind)
+    local insight = ThePlayer and ThePlayer.replica and ThePlayer.replica.insight
+    if insight == nil or insight.RequestInformation == nil then return end
+    local now = GetTime()
+    local r = _chest_requests[inst]
+    if r == nil then r = { t = -math.huge, tries = 0 }; _chest_requests[inst] = r end
+    if blind and r.tries >= MAX_BLIND_TRIES then return end
+    local gap = (blind or CraftingMenuOpen()) and REQUEST_GAP_OPEN or REQUEST_GAP_CLOSED
+    if now - r.t < gap then return end
+    r.t = now
+    r.tries = blind and (r.tries + 1) or 0
+    pcall(insight.RequestInformation, insight, inst, { debounce = 1 })
+end
+
+function InsightUtil.GetChestContents(inst)
+    if inst == nil or not InsightUtil.IsAvailable() then return nil, true end
+    local info = InsightUtil.GetAll(inst)
+    local cont = info ~= nil and type(info.special_data) == "table"
+        and info.special_data.container or nil
+    local contents = nil
+    if cont ~= nil and type(cont.contents) == "table" then
+        contents = {}
+        for _, v in ipairs(cont.contents) do
+            if v ~= nil and v.prefab ~= nil then
+                contents[v.prefab] = (contents[v.prefab] or 0) + (tonumber(v.stacksize) or 1)
+            end
+        end
+    end
+    RequestChestInfo(inst, contents == nil)
+    if contents == nil or next(contents) == nil then return nil, true end
+    return contents, true
+end
+
 -- 容器内容检查：Insight 是否追踪到该实体含有指定 prefab。
 -- 直接调用 Insight mod 客户端 replica 的 ContainerHas；未装 Insight 或不可用则返回 false。
 -- prefab 可为字符串或带 .prefab 的实体。

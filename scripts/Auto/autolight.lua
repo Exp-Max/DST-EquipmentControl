@@ -46,7 +46,7 @@ end
 -- 判定与 configutil 的 LIGHT 抑制共用 PlayerUtil:NeedsLightProtection()，只有一份基线。
 -- 战斗抑制由 configutil:IsSuppressed 统一裁决：autolight 只发请求，宣告由 NoteEnterDark 解除抑制。
 local function TryEquipLight()
-    if not MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.LIGHT then
+    if not ConfigUtil.AUTO_EQUIP.LIGHT then
         return
     end
     if not PlayerUtil:NeedsLightProtection() then

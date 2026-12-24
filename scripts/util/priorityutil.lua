@@ -1,3 +1,4 @@
+local Config = require "util/config"
 local ItemUtil = require "util/itemutil"
 
 local PriorityUtil = {}
@@ -16,7 +17,7 @@ local Settings =
 local function SetSettings()
     for i = #Settings, 1, -1 do
         local key = Settings[i]
-        Settings[key] = GetModConfigData(key, MOD_EQUIPMENT_CONTROL.MODNAME)
+        Settings[key] = GetModConfigData(key, Config.MODNAME)
         Settings[i] = nil
     end
 end

@@ -150,7 +150,7 @@ end
 local function IsToolEnabled(actionName)
     local category = TOOL_CATEGORY_MAP[actionName]
     if category then
-        local toggle = MOD_EQUIPMENT_CONTROL.AUTO_EQUIP[category]
+        local toggle = ConfigUtil.AUTO_EQUIP[category]
         return toggle == nil or toggle == true
     end
     return true
@@ -323,8 +323,9 @@ local RMB_SPECIAL_ACTIONS = {
     {
         name = "MEDALTRANSPLANT",
         condition = function(target, toolAction)
-            return target and target:IsValid()
-                and target:HasTag("MEDALTRANSPLANT_workable")
+            if not (target and target:IsValid()) then return false end
+            if not target:HasTag("MEDALTRANSPLANT_workable") then return false end
+            return WorldUtil:IsFullMoon() or (ThePlayer and ThePlayer:HasTag("inmoonlight"))
         end,
         findTool = function()
             return InventoryUtil:FindItemAnywhere("medal_moonglass_shovel")
@@ -424,7 +425,7 @@ local function ModifyMouseActions(self, position, target, lmb, rmb)
     if not InventoryUtil:GetActiveItem()
         and not InventoryUtil:IsHeavyLifting()
         and target == nil
-        and GLOBAL.GetModConfigData("QUICK_ACTION_ROW", MOD_EQUIPMENT_CONTROL.MODNAME)
+        and GLOBAL.GetModConfigData("QUICK_ACTION_ROW", ConfigUtil.MODNAME)
         and GLOBAL.ThePlayer:GetCurrentPlatform() ~= nil
     then
         local oar = GetOarFromInventory()

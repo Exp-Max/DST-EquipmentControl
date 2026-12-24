@@ -7,7 +7,8 @@
 --   3. 多角度闪避寻路：12个角度从威胁放射状搜索安全点
 --   4. 可选：自动切手杖/橙宝石法杖加速
 
-local CONFIG = MOD_EQUIPMENT_CONTROL.CONFIG
+local ConfigUtil = require "util/configutil"
+local CONFIG = ConfigUtil.CONFIG
 local InventoryUtil = require("util/inventoryutil")
 local PlayerUtil = require "util/playerutil"
 

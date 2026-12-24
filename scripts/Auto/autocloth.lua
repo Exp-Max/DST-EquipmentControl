@@ -29,6 +29,21 @@ local function IsStormGoggleEquipped()
     return PlayerUtil:IsInStorm() and InventoryUtil:HasEquipped(IsGoggle)
 end
 
+-- 蓝晶帽/羽绒服已提供同等降温/回温与烧伤免疫：视同装备对应勋章，
+-- 供自动勋章据此不切蓝晶/羽绒/浴火勋章（衣物判定收在自动衣服模块）。
+ConfigUtil:SetModuleAPI("autocloth", {
+    IsBlueCrystalHatEquipped = function()
+        return InventoryUtil:HasEquipped(function(item)
+            return item ~= nil and item.prefab == "hat_blue_crystal"
+        end)
+    end,
+    IsDownFilledCoatEquipped = function()
+        return InventoryUtil:HasEquipped(function(item)
+            return item ~= nil and item.prefab == "down_filled_coat"
+        end)
+    end,
+})
+
 -- 候选衣物来源：主物品栏 + 背包 + 已打开的容器。
 -- 官方 Inventory:CanAccessItem 的判定是：物品的直接 owner 是玩家，
 -- 或其所在 container 正被玩家打开（IsOpenedBy 且非 readonlycontainer）；
@@ -100,11 +115,11 @@ local function EquipRainGear(is_enter, force)
     -- 取"已实际装备护甲"的槽，无默认兜底（未装备不预判，避免误伤自定义槽物品）。
     local armorSlots = (not force) and threaten
         and InventoryUtil:GetEquippedSlotsOf(function(i) return ItemUtil:IsArmor(i) end) or {}
-    local headBlockedByCombat = (not force) and MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.ARMORHAT and threaten
+    local headBlockedByCombat = (not force) and ConfigUtil.AUTO_EQUIP.ARMORHAT and threaten
     -- 雨具（手持/身体）在战斗威胁时让出护甲占用的槽；武器占手（WEAPONS 开关开+威胁，预测性让位）
     local rainBlockedByCombat = (not force)
-              and (MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.ARMORBODY or MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.WEAPONS)
-              and threaten
+        and (ConfigUtil.AUTO_EQUIP.ARMORBODY or ConfigUtil.AUTO_EQUIP.WEAPONS)
+        and threaten
 
     local head_item, head_val = GetBestItem(IsHat, function(i) return ItemUtil:GetWaterproofValue(i) end)
     local rain_item, rain_val = GetBestItem(function(i) return ItemUtil:IsRainGear(i) end, function(i) return ItemUtil:GetWaterproofValue(i) end)
@@ -113,12 +128,12 @@ local function EquipRainGear(is_enter, force)
     local in_rain = InventoryUtil:FindEquipped(function(i) return ItemUtil:IsRainGear(i) end)
 
     -- 无光环境下头部有光源 → 不换雨帽（黑暗伤害直接致死）；关掉自动光源后该约束自动取消
-    local head_blocked = MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.LIGHT
+    local head_blocked = ConfigUtil.AUTO_EQUIP.LIGHT
         and in_head and ItemUtil:IsLightSource(in_head) and not PlayerUtil:IsInLight()
 
     -- 1) 优先换头部雨帽；是否"够防雨"改由全身已装备防水值累加判定（见下）。
     --    官方防水值：草帽/蜂帽/橄榄球头盔 0.2、草伞 0.5、雨帽 0.7、猪皮伞 0.9、眼球伞帽 1。
-    if head_item and MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.CLOTHINGHAT
+    if head_item and ConfigUtil.AUTO_EQUIP.CLOTHINGHAT
             and not head_blocked
             and not (headBlockedByCombat and armorSlots[ItemUtil:GetEquipSlot(head_item)])
             -- 风暴护目镜优先于雨帽：风暴中已戴护目镜时，雨帽不再覆盖它
@@ -143,12 +158,12 @@ local function EquipRainGear(is_enter, force)
     if equipped_waterproof < 1 then
         -- 2) 防水不足 100% → 穿"最佳雨具"（手持雨伞或身体雨衣，按防水值取最高者），统一受"自动身体衣物"开关控制。
         --    身体雨衣被背包占 BODY 槽时穿不上 → 回退到手持雨伞（不挤背包、背包不能丢）。
-        if rain_item and MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.CLOTHINGBODY
-                and not (rainBlockedByCombat
-                         and (armorSlots[ItemUtil:GetEquipSlot(rain_item)]
-                              or (MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.WEAPONS
-                                  and ItemUtil:GetEquipSlot(rain_item) == EQUIPSLOTS.HANDS)))
-                and CanReplace(in_rain, is_enter, function(i) return ItemUtil:IsRainGear(i) end, ItemUtil:GetWaterproofValue(in_rain), rain_val) then
+        if rain_item and ConfigUtil.AUTO_EQUIP.CLOTHINGBODY
+            and not (rainBlockedByCombat
+            and (armorSlots[ItemUtil:GetEquipSlot(rain_item)]
+            or (ConfigUtil.AUTO_EQUIP.WEAPONS
+            and ItemUtil:GetEquipSlot(rain_item) == EQUIPSLOTS.HANDS)))
+            and CanReplace(in_rain, is_enter, function(i) return ItemUtil:IsRainGear(i) end, ItemUtil:GetWaterproofValue(in_rain), rain_val) then
             local is_hand = ItemUtil:GetEquipSlot(rain_item) == EQUIPSLOTS.HANDS
             if (not is_hand) and WouldDisplaceBackpack(rain_item) then
                 -- 背包占身体槽，雨衣穿不上 → 改穿手持雨伞（若有）
@@ -183,8 +198,8 @@ local function EquipInsulationClothing(season_type, is_enter, force)
     -- 取"已实际装备护甲"的槽，无默认兜底（未装备不预判，避免误伤自定义槽物品）。
     local armorSlots = (not force) and threaten
         and InventoryUtil:GetEquippedSlotsOf(function(i) return ItemUtil:IsArmor(i) end) or {}
-    local headBlockedByCombat = (not force) and MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.ARMORHAT and threaten
-    local bodyBlockedByCombat = (not force) and MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.ARMORBODY and threaten
+    local headBlockedByCombat = (not force) and ConfigUtil.AUTO_EQUIP.ARMORHAT and threaten
+    local bodyBlockedByCombat = (not force) and ConfigUtil.AUTO_EQUIP.ARMORBODY and threaten
 
     local value_fn = function(item) return GetInsulationValue(item, season_type) end
     local head_item, head_val = GetBestItem(IsHat, value_fn)
@@ -193,7 +208,7 @@ local function EquipInsulationClothing(season_type, is_enter, force)
     local in_head = InventoryUtil:FindEquipped(IsHat)
     local in_body = InventoryUtil:FindEquipped(IsBody)
 
-    if head_item and MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.CLOTHINGHAT
+    if head_item and ConfigUtil.AUTO_EQUIP.CLOTHINGHAT
             and not (headBlockedByCombat and armorSlots[ItemUtil:GetEquipSlot(head_item)])
             -- 风暴护目镜优先于季节帽：风暴中已戴护目镜时，季节帽（如隔热眼球伞）不再覆盖它
             and not IsStormGoggleEquipped()
@@ -204,7 +219,7 @@ local function EquipInsulationClothing(season_type, is_enter, force)
         ConfigUtil:AutoEquip("CLOTHINGHAT", head_item, true, force)
     end
 
-    if body_item and MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.CLOTHINGBODY
+    if body_item and ConfigUtil.AUTO_EQUIP.CLOTHINGBODY
             and not (bodyBlockedByCombat and armorSlots[ItemUtil:GetEquipSlot(body_item)])
             and CanReplace(in_body, is_enter, IsBody, GetInsulationValue(in_body, season_type), body_val)
             and not WouldDisplaceBackpack(body_item) then
@@ -218,7 +233,7 @@ end
 -- ===== 风暴护目镜 =====
 
 local function EquipStormGoggles()
-    if not MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.CLOTHINGHAT then
+    if not ConfigUtil.AUTO_EQUIP.CLOTHINGHAT then
         return
     end
 
@@ -247,7 +262,7 @@ local function OnReevaluate()
     local force = _force_clothing
     _force_clothing = false
 
-    if not MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.CLOTHINGHAT and not MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.CLOTHINGBODY then
+    if not ConfigUtil.AUTO_EQUIP.CLOTHINGHAT and not ConfigUtil.AUTO_EQUIP.CLOTHINGBODY then
         _active_mode = nil
         return
     end
@@ -350,13 +365,13 @@ local function Init()
     ThePlayer:ListenForEvent("autoequeiptoggled", function(_, data)
         if not data then return end
         if data.category == "CLOTHINGHAT" or data.category == "CLOTHINGBODY" then
-            if MOD_EQUIPMENT_CONTROL.AUTO_EQUIP[data.category] then
+            if ConfigUtil.AUTO_EQUIP[data.category] then
                 _active_mode = nil
             end
             OnReevaluate()
         elseif data.category == "ARMORHAT" or data.category == "ARMORBODY" then
             -- 关闭该护甲开关 → 强制衣物覆盖回对应槽
-            if not MOD_EQUIPMENT_CONTROL.AUTO_EQUIP[data.category] then
+            if not ConfigUtil.AUTO_EQUIP[data.category] then
                 _force_clothing = true
             end
             _active_mode = nil
@@ -386,7 +401,7 @@ local function Init()
     -- 物品栏变化（拾取/移动/卸下）→ 重新评估衣物：只要自动衣物开关开启就重评，
     -- 不再依赖 _active_mode（否则 _active_mode 异常为 nil 时连"动一下物品栏"都触发不了重评）。
     local function OnInventoryChanged(data)
-        if not (MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.CLOTHINGHAT or MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.CLOTHINGBODY) then
+        if not (ConfigUtil.AUTO_EQUIP.CLOTHINGHAT or ConfigUtil.AUTO_EQUIP.CLOTHINGBODY) then
             return
         end
         if data and not data.item then

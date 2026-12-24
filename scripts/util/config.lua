@@ -1,7 +1,7 @@
 --============================================================================
 -- 动态配置层：替代 modinfo 的 GetModConfigData，供 HUD 内实时开关并持久化
 --
--- 唯一权威：MOD_EQUIPMENT_CONTROL.CONFIG（key => value），读写都走这里。
+-- 唯一权威：Config.CONFIG（key => value），读写都走这里。
 -- 存盘时机：由 Config:Set() 统一负责——值真正变化时才写盘一次（Config:Save(true)）。
 --          调用方只管设置值，不要再额外调用 ConfigSave，避免一次改动写两遍。
 --          modmain 的 playerdeactivated 兜底 Save() 只在有未落盘改动时生效。
@@ -237,18 +237,10 @@ function Config:Save(force)
 end
 
 -------------------------------------------------------------------------------
--- 对外挂载
+-- 对外接口（ConfigUtil 以 __index 继承本表，全模组统一经 ConfigUtil 取用）
 -------------------------------------------------------------------------------
-local MEC = MOD_EQUIPMENT_CONTROL
-if MEC == nil then
-    -- modmain 会在写 GLOBAL.MOD_EQUIPMENT_CONTROL 之后才 require 本文件，
-    -- 走到这里说明加载顺序被改坏了，直接报错好过静默失效。
-    error("[Equipment Control] util/config 需在 GLOBAL.MOD_EQUIPMENT_CONTROL 赋值之后加载")
-    return Config
-end
-
 -- 主配置表：直接读写即可（CONFIG.KEY = v / CONFIG.KEY）
-MEC.CONFIG = setmetatable({}, {
+Config.CONFIG = setmetatable({}, {
     __index = function(_, k)
         return Config:Get(k)
     end,
@@ -259,7 +251,7 @@ MEC.CONFIG = setmetatable({}, {
 
 -- 自动装备开关：读写转发到 CONFIG 的 AUTO_EQUIP_<分类>，
 -- 使 widgets/itembutton 的中键切换与各 Auto 模块的读取自动获得持久化，调用方无需改动。
-MEC.AUTO_EQUIP = setmetatable({}, {
+Config.AUTO_EQUIP = setmetatable({}, {
     __index = function(_, category)
         return Config:Get("AUTO_EQUIP_" .. tostring(category))
     end,
@@ -267,5 +259,14 @@ MEC.AUTO_EQUIP = setmetatable({}, {
         Config:Set("AUTO_EQUIP_" .. tostring(category), value)
     end,
 })
+
+-- 运行元信息（modmain 加载期注入一次）：供各模块读取，不再依赖全局表。
+Config.MODNAME = nil
+Config.STRINGS = nil
+Config.SPECIALFOOD = nil
+Config.KEYBINDSERVICE = nil
+Config.AUTO_FROM_OPEN_CONTAINERS = nil
+Config.PICKUP_FILTER = {}
+Config.MODROOT = nil
 
 return Config

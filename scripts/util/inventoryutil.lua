@@ -10,6 +10,8 @@
 --   四、物品查询/扩展（mod 特有）
 --   五、容器 swap（跨容器瞬发换位，含 RPC 变体）
 
+local Config = require "util/config"
+
 local InventoryUtil = {}  -- 库存功能表
 
 -- 归一化容器对象：容器实体 → container replica（物品栏 replica / classified 原样返回）
@@ -814,7 +816,7 @@ function InventoryUtil:CanUseInPlace(item)
     local bp = self:GetBackpack()
     if replica == bp then return self:IsContainerOpened(replica) end
     -- 位于其它已打开容器：受"从打开容器取用"配置控制
-    if not MOD_EQUIPMENT_CONTROL.AUTO_FROM_OPEN_CONTAINERS then return false end
+    if not Config.AUTO_FROM_OPEN_CONTAINERS then return false end
     -- 服务端 CanAccessItem 要求容器正被该玩家打开（容器可能刚被关掉）
     return self:IsContainerOpened(replica)
 end

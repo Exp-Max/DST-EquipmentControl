@@ -15,10 +15,11 @@ local InsightUtil = require("util/insightutil")
 local ShowMeUtil = require("util/showmeutil")
 local InventoryEventService = require("util/inventoryeventservice")
 local ItemUtil = require("util/itemutil")
+local ConfigUtil = require("util/configutil")
 local AutocookPanel = require("widgets/autocookpanel")
 local Planner = require("util/autocookplanner")
 
-local CONFIG = MOD_EQUIPMENT_CONTROL.CONFIG
+local CONFIG = ConfigUtil.CONFIG
 
 -- 棱镜「月炆宝炊」没有 stewer 标签：容器每 5 槽一行（前 4 槽食材、第 5 槽产物），
 -- acceptsstacks 默认 true，配方按 portablecookpot 计算；inf 版为 20 槽（4 行）。
@@ -295,7 +296,7 @@ end
 -- 关闭容器客户端拿不到实时槽位（container_classified 只在打开期间同步），
 -- 优先级：Insight 精确计数 > EC 箱子记忆快照 > ShowMe 存在性。
 local function AddEstimatedSources(census, cooker_inst)
-    local CM = MOD_EQUIPMENT_CONTROL.CM
+    local CM = ConfigUtil:GetChestMemoryAPI()
 
     for _, ent in ipairs(FindNearbyContainers(cooker_inst)) do
         if IsScannableStorage(ent, cooker_inst) then
@@ -1000,7 +1001,7 @@ local function OpenAutocookPanel(cooker_inst, container_widget)
 
     panel.on_update = PumpPlanner
     panel.on_retrieve = function(panel_widget, prefab)
-        local CM = MOD_EQUIPMENT_CONTROL.CM
+        local CM = ConfigUtil:GetChestMemoryAPI()
         if CM == nil or CM.FindAndRetrieve == nil then return end
         -- 优先投进当前打开的锅：锅有效且有空槽时把取物目标指向锅，
         -- 锅满/不可用（如调味面板 active_cooker=nil）则回退为取到身上。
@@ -1256,6 +1257,14 @@ AddClassPostConstruct("widgets/containerwidget", function(container_widget)
     function container_widget:Close(...)
         local closing_container = self.container
         local ret = OldClose(self, ...)
+
+        -- 关闭锅具只撤自动勋章的烹饪上下文（cook 来源），不动 walkto / 环境等其它来源
+        if IsCooker(closing_container) then
+            local api = ConfigUtil:GetAutoMedalAPI()
+            if api and api.ClearCookContext then
+                api.ClearCookContext()
+            end
+        end
 
         if closing_container ~= nil and closing_container == active_cooker then
             active_cooker = nil

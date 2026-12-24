@@ -22,12 +22,13 @@ local ImageButton = require "widgets/imagebutton"
 local Grid = require "widgets/grid"
 local Text = require "widgets/text"
 local TEMPLATES = require "widgets/redux/templates"
+local ConfigUtil = require "util/configutil"
 
 --============================================================================
--- 动态配置：统一由 util/config.lua 提供（modmain 最先加载）
---   MOD_EQUIPMENT_CONTROL.CONFIG.KEY           读写配置项，自动持久化
---   MOD_EQUIPMENT_CONTROL.IsFilterRemoved(key) 滤镜消除（filterremover，同样走 CONFIG）
---   MOD_EQUIPMENT_CONTROL.AUTO_EQUIP[分类]      自动装备开关（转发到 CONFIG 的代理表）
+-- 动态配置与各 Auto 模块 API：统一由 util/configutil.lua 提供（modmain 最先加载）
+--   ConfigUtil.CONFIG.KEY                读写配置项，自动持久化
+--   ConfigUtil:IsFilterRemoved(key)      滤镜消除（filterremover，同样走 CONFIG）
+--   ConfigUtil.AUTO_EQUIP[分类]          自动装备开关（转发到 CONFIG 的代理表）
 -- 默认值清单、滤镜 key 清单都在 util/config.lua，本文件只负责 UI。
 --============================================================================
 
@@ -167,7 +168,7 @@ for _, v in ipairs(FILTER_RAW) do
         type = "toggle",
         filter_key = key,                  -- 真实滤镜 key，由 IsFilterRemoved/SetFilterRemoved 实时控制
         get_state = function()
-            return MOD_EQUIPMENT_CONTROL.IsFilterRemoved(key)
+            return ConfigUtil:IsFilterRemoved(key)
         end,
     })
 end
@@ -191,16 +192,16 @@ local FEATURES = {
     { conf = "PICKUP_FILTER", label = "拾取过滤", icon = "backpack",
         hint = "列出附近地面物品，点击加入/移出拾取过滤",
         sub = function()
-            local MEC = MOD_EQUIPMENT_CONTROL
-            local dist = MEC.CONFIG.PICKUP_FILTER_RANGE or 30
+            local AF = ConfigUtil:GetAutoFilterAPI()
+            local dist = ConfigUtil.CONFIG.PICKUP_FILTER_RANGE or 30
             local items = {}
-            for _, it in ipairs(MEC.AUTOFILTER.GetGroundItems(dist) or {}) do
+            for _, it in ipairs(AF.GetGroundItems(dist) or {}) do
                 table.insert(items, {
                     type    = "toggle",
                     label   = it.name,
                     icon    = it.prefab,
-                    get_on  = function() return MEC.AUTOFILTER.IsPickup(it.prefab) end,
-                    onclick = function() MEC.AUTOFILTER.TogglePickup(it.prefab) end,
+                    get_on  = function() return AF.IsPickup(it.prefab) end,
+                    onclick = function() AF.TogglePickup(it.prefab) end,
                 })
             end
             table.insert(items, {
@@ -213,16 +214,16 @@ local FEATURES = {
     { conf = "ATTACK_FILTER", label = "攻击过滤", icon = "spear",
         hint = "列出附近可攻击生物，点击加入/移出攻击过滤",
         sub = function()
-            local MEC = MOD_EQUIPMENT_CONTROL
-            local dist = MEC.CONFIG.ATTACK_FILTER_RANGE or 30
+            local AF = ConfigUtil:GetAutoFilterAPI()
+            local dist = ConfigUtil.CONFIG.ATTACK_FILTER_RANGE or 30
             local items = {}
-            for _, it in ipairs(MEC.AUTOFILTER.GetNearbyCreatures(dist) or {}) do
+            for _, it in ipairs(AF.GetNearbyCreatures(dist) or {}) do
                 table.insert(items, {
                     type    = "toggle",
                     label   = it.name,
                     icon    = it.prefab,
-                    get_on  = function() return MEC.AUTOFILTER.IsAttack(it.prefab) end,
-                    onclick = function() MEC.AUTOFILTER.ToggleAttack(it.prefab) end,
+                    get_on  = function() return AF.IsAttack(it.prefab) end,
+                    onclick = function() AF.ToggleAttack(it.prefab) end,
                 })
             end
             table.insert(items, {
@@ -246,7 +247,7 @@ local FEATURES = {
         hint = "打开坐标轮盘",
         sub = { { type = "action", label = "打开坐标轮盘", trigger = true } } },
     { conf = "MEAT_PRIORITIZATION_MODE", label = "肉类优先", icon = "meat",
-        get_state = function() return MOD_EQUIPMENT_CONTROL.GetMeatMode and MOD_EQUIPMENT_CONTROL.GetMeatMode() end,
+        get_state = function() return ConfigUtil:GetMeatMode() end,
         hint = "开关肉类优先",
         sub = { { type = "toggle", label = "启用肉类优先", get_state = true } } },
     { conf = "DROPKEY", label = "放下灯笼", icon = "lantern",
@@ -266,7 +267,7 @@ local FEATURES = {
                 on_toggle = function()
                     local tracker = ThePlayer and ThePlayer.components.damagetracker
                     if tracker then
-                        tracker:SetHealthbarEnabled(MOD_EQUIPMENT_CONTROL.CONFIG.HEALTHBAR_ENABLED)
+                        tracker:SetHealthbarEnabled(ConfigUtil.CONFIG.HEALTHBAR_ENABLED)
                     end
                 end },
             { type = "toggle", label = "本地伤害预测", config_key = "DAMAGE_ESTIMATION" },
@@ -295,10 +296,10 @@ local FEATURES = {
             -- on_toggle：这三项都影响 STRINGS.ACTIONS.BLINK 的悬停文本（"传送 (Disabled)" / 剩余点击数），
             -- 由 telepoof 统一渲染。不刷新的话提示会停留在旧状态（原先的开关键位入口已刷新，HUD 入口漏了）。
             { type = "toggle", label = "默认禁用传送", config_key = "TELEPOOF_DISABLED",
-                on_toggle = function() MOD_EQUIPMENT_CONTROL.RefreshTelepoofDisplay() end },
+                on_toggle = function() ConfigUtil:RefreshTelepoofDisplay() end },
             { type = "toggle", label = "隐藏悬浮提示", config_key = "TELEPOOF_HOVER" },
             { type = "toggle", label = "沃拓克斯跳跃", config_key = "TELEPOOF_WORTOX",
-                on_toggle = function() MOD_EQUIPMENT_CONTROL.RefreshTelepoofDisplay() end },
+                on_toggle = function() ConfigUtil:RefreshTelepoofDisplay() end },
         } },
     { conf = "QUICK_ACTIONS", label = "快捷动作", icon = "axe",
         hint = "配置快捷动作选项",
@@ -328,9 +329,7 @@ local FEATURES = {
             { type = "toggle", label = "吸收黑暗灵魂",   config_key = "QUICK_ACTION_MEDAL_SOUL_ABSORB" },
             { type = "toggle", label = "黑暗灵魂自动",   config_key = "QUICK_ACTION_MEDAL_SOUL_AUTO",
                 on_toggle = function()
-                    if MOD_EQUIPMENT_CONTROL.StopDarkSoulAuto then
-                        MOD_EQUIPMENT_CONTROL.StopDarkSoulAuto()
-                    end
+                    ConfigUtil:StopDarkSoulAuto()
                 end },
         } },
 
@@ -342,11 +341,9 @@ local FEATURES = {
     { conf = "GRIDALIGN", label = "几何对齐", icon = "turf_woodfloor",
         hint = "让建筑对齐网格显示在网格线（顶点）上；原版设置需开启「建筑对齐」\n间距档位用官方「切换对齐网格」键切换",
         sub = (function()
-            -- 懒引用：confighud 先于 Auto/gridalign 加载，此处只能在点击时取
+            -- 懒引用：ConfigUtil 内部在点击时惰性取 Auto/gridalign 的 API
             local function refresh()
-                if MOD_EQUIPMENT_CONTROL.RefreshGridAlign then
-                    MOD_EQUIPMENT_CONTROL.RefreshGridAlign()
-                end
+                ConfigUtil:RefreshGridAlign()
             end
             return {
                 { type = "toggle", label = "总开关",       config_key = "GRIDALIGN_ENABLED", on_toggle = refresh },
@@ -364,11 +361,11 @@ local FEATURES = {
                 value_key = "GRIDALIGN_ALPHA", min = 0.1, max = 1.0, step = 0.05 },
                 { type = "action", label = function()
                     local names = { [0] = "关", [1] = "2x2", [2] = "3x3", [3] = "4x4", [4] = "六边形" }
-                    local mode = MOD_EQUIPMENT_CONTROL.CONFIG.GRIDALIGN_FARM or 0
+                    local mode = ConfigUtil.CONFIG.GRIDALIGN_FARM or 0
                     return "锄地网格：" .. (names[mode] or tostring(mode))
                 end, fn = function()
-                    local mode = MOD_EQUIPMENT_CONTROL.CONFIG.GRIDALIGN_FARM or 0
-                    MOD_EQUIPMENT_CONTROL.CONFIG.GRIDALIGN_FARM = (mode + 1) % 5
+                    local mode = ConfigUtil.CONFIG.GRIDALIGN_FARM or 0
+                    ConfigUtil.CONFIG.GRIDALIGN_FARM = (mode + 1) % 5
                     refresh()
                 end },
             }
@@ -388,23 +385,23 @@ local FEATURES = {
             { type = "toggle", label = "自动切手杖加速", config_key = "DODGE_USE_CANE" },
             { type = "slider", label = "砍倒刀数(0=自动)", value_key = "DODGE_CHOPS_OVERRIDE",
                 min = 0, max = 20, step = 1,
-                label_format = function(v) return v == 0 and MOD_EQUIPMENT_CONTROL.STRINGS.CONFIG.DODGE_AUTO or tostring(v) end },
+                label_format = function(v) return v == 0 and ConfigUtil.STRINGS.CONFIG.DODGE_AUTO or tostring(v) end },
         } },
     { conf = "CHEST_MEMORY", label = "箱子记忆", icon = "treasurechest",
         hint = "无需打开即可查看箱内物品；支持历史浏览和物品高亮",
         sub = {
             { type = "toggle", label = "箱子记忆总开关", config_key = "CHEST_MEMORY_ENABLED",
                 on_toggle = function()
-                    MOD_EQUIPMENT_CONTROL.SetChestMemoryEnabled(
-                        MOD_EQUIPMENT_CONTROL.CONFIG.CHEST_MEMORY_ENABLED)
+                    ConfigUtil:SetChestMemoryEnabled(
+                        ConfigUtil.CONFIG.CHEST_MEMORY_ENABLED)
                 end },
             { type = "action", label = function()
-                local strings = MOD_EQUIPMENT_CONTROL.STRINGS
-                local mode = MOD_EQUIPMENT_CONTROL.CONFIG.CHEST_MEMORY_DISPLAY_TYPE or "all"
+                local strings = ConfigUtil.STRINGS
+                local mode = ConfigUtil.CONFIG.CHEST_MEMORY_DISPLAY_TYPE or "all"
                 return string.format(strings.PROMPTS.CHEST_MEMORY_DISPLAY_BUTTON,
                     strings.CHEST_MEMORY_DISPLAY[string.upper(mode)] or mode)
             end, icon = "treasurechest",
-                fn = function() MOD_EQUIPMENT_CONTROL.CycleChestMemoryDisplay() end },
+                fn = function() ConfigUtil:CycleChestMemoryDisplay() end },
         } },
 }
 
@@ -643,7 +640,7 @@ end
 -- 没有对应静态图的滤镜（色彩立方 / 扭曲 / 泛光等）直接跳过，悬停无预览。
 -------------------------------------------------------------------------------
 function ConfigHUD:PreviewFilter(key)
-    local p = MOD_EQUIPMENT_CONTROL.FILTER_PREVIEW[key]
+    local p = ConfigUtil:GetFilterPreview(key)
     if p == nil then return end
     if self.preview_img == nil then
         -- 挂到 playerhud 根（屏幕正中、位于 controls 之下）：避开本 HUD 挂在 right_root
@@ -713,11 +710,11 @@ function ConfigHUD:ShowSubPanel(feature)
             if get_on == nil and it.type == "toggle" then
                 if it.filter_key then
                     get_on = function()
-                        return MOD_EQUIPMENT_CONTROL.IsFilterRemoved(it.filter_key)
+                        return ConfigUtil:IsFilterRemoved(it.filter_key)
                     end
                 elseif it.config_key then
                     get_on = function()
-                        return MOD_EQUIPMENT_CONTROL.CONFIG[it.config_key]
+                        return ConfigUtil.CONFIG[it.config_key]
                     end
                 elseif it.get_state then
                     get_on = function()
@@ -734,20 +731,20 @@ function ConfigHUD:ShowSubPanel(feature)
                         onclick = it.fn
                     else
                         onclick = function()
-                            MOD_EQUIPMENT_CONTROL.KEYBINDSERVICE:Trigger(it.conf or feature.conf)
+                            ConfigUtil.KEYBINDSERVICE:Trigger(it.conf or feature.conf)
                         end
                     end
                 elseif it.type == "toggle" then
                     onclick = function()
                         if it.filter_key then
-                            MOD_EQUIPMENT_CONTROL.SetFilterRemoved(it.filter_key, not MOD_EQUIPMENT_CONTROL.IsFilterRemoved(it.filter_key))
+                            ConfigUtil:SetFilterRemoved(it.filter_key, not ConfigUtil:IsFilterRemoved(it.filter_key))
                         elseif it.config_key then
-                            MOD_EQUIPMENT_CONTROL.CONFIG[it.config_key] = not MOD_EQUIPMENT_CONTROL.CONFIG[it.config_key]
+                            ConfigUtil.CONFIG[it.config_key] = not ConfigUtil.CONFIG[it.config_key]
                             -- Config:Set 已在值变化时即时落盘，这里不再重复保存
                             -- 可选：翻转后的副作用刷新（如几何对齐需重建对齐动作集 / 插撤官方网格档位）
                             if it.on_toggle then it.on_toggle() end
                         elseif feature.get_state then
-                            MOD_EQUIPMENT_CONTROL.KEYBINDSERVICE:Trigger(feature.conf)
+                            ConfigUtil.KEYBINDSERVICE:Trigger(feature.conf)
                         end
                     end
                 end
@@ -939,7 +936,7 @@ function ConfigHUD:BuildSlider(sl)
     -- 统一刷新：把手 X 位置 + 百分比文字
     local function Refresh()
         local max = GetMax()
-        local v = MOD_EQUIPMENT_CONTROL.CONFIG[sl.value_key] or sl.min
+        local v = ConfigUtil.CONFIG[sl.value_key] or sl.min
         v = math.clamp(v, sl.min, max)
         local range = max - sl.min
         local pct = range > 0 and math.clamp((v - sl.min) / range, 0, 1) or 0
@@ -969,9 +966,9 @@ function ConfigHUD:BuildSlider(sl)
             math.floor((pct * (max - sl.min) + sl.min) / sl.step + 0.5) * sl.step,
             sl.min, max
         )
-        local cur = MOD_EQUIPMENT_CONTROL.CONFIG[sl.value_key] or sl.min
+        local cur = ConfigUtil.CONFIG[sl.value_key] or sl.min
         if newval ~= cur then
-            MOD_EQUIPMENT_CONTROL.CONFIG[sl.value_key] = newval
+            ConfigUtil.CONFIG[sl.value_key] = newval
             AfterChange(newval)
         end
     end
@@ -994,16 +991,16 @@ function ConfigHUD:BuildSlider(sl)
     -- 左按钮：每次减一个步长
     left_btn:SetOnClick(function()
         local max = GetMax()
-        local newval = math.clamp((MOD_EQUIPMENT_CONTROL.CONFIG[sl.value_key] or sl.min) - sl.step, sl.min, max)
-        MOD_EQUIPMENT_CONTROL.CONFIG[sl.value_key] = newval
+        local newval = math.clamp((ConfigUtil.CONFIG[sl.value_key] or sl.min) - sl.step, sl.min, max)
+        ConfigUtil.CONFIG[sl.value_key] = newval
         AfterChange(newval)
     end)
 
     -- 右按钮：每次加一个步长
     right_btn:SetOnClick(function()
         local max = GetMax()
-        local newval = math.clamp((MOD_EQUIPMENT_CONTROL.CONFIG[sl.value_key] or sl.min) + sl.step, sl.min, max)
-        MOD_EQUIPMENT_CONTROL.CONFIG[sl.value_key] = newval
+        local newval = math.clamp((ConfigUtil.CONFIG[sl.value_key] or sl.min) + sl.step, sl.min, max)
+        ConfigUtil.CONFIG[sl.value_key] = newval
         AfterChange(newval)
     end)
 
@@ -1012,11 +1009,11 @@ function ConfigHUD:BuildSlider(sl)
     w.OnMouseButton = function(slider, button, down, x, y)
         if down and (button == MOUSEBUTTON_SCROLLUP or button == MOUSEBUTTON_SCROLLDOWN) then
             local max = GetMax()
-            local cur = MOD_EQUIPMENT_CONTROL.CONFIG[sl.value_key] or sl.min
+            local cur = ConfigUtil.CONFIG[sl.value_key] or sl.min
             local newval = cur + (button == MOUSEBUTTON_SCROLLUP and sl.step or -sl.step)
             newval = math.clamp(newval, sl.min, max)
             if newval ~= cur then
-                MOD_EQUIPMENT_CONTROL.CONFIG[sl.value_key] = newval
+                ConfigUtil.CONFIG[sl.value_key] = newval
                 AfterChange(newval)
             end
             return true

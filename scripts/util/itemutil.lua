@@ -2,6 +2,7 @@
 -- 文件: scripts/util/itemutil.lua
 
 local CacheService = require "util/cacheservice"
+local Config = require "util/config"
 local InventoryUtil = require "util/inventoryutil"
 local cooking = require("cooking")
 
@@ -22,7 +23,7 @@ local function FindMatchingItem(matchFn)
         end
     end
     -- 开启"从打开容器取物"时，追加已打开容器（箱子/冰箱等）扫描
-    if MOD_EQUIPMENT_CONTROL.AUTO_FROM_OPEN_CONTAINERS then
+    if Config.AUTO_FROM_OPEN_CONTAINERS then
         for _, invItem in ipairs(InventoryUtil:GetOpenContainerItems()) do
             if matchFn(invItem) then
                 return invItem
@@ -1310,7 +1311,7 @@ end
 --   本文件是 require 加载的，跑在**游戏全局环境**（带 strict.lua，读未声明的全局变量会直接报错），
 --   而 GLOBAL 是 mod 环境独有的字段，那里根本没有——裸读会报
 --   "variable 'GLOBAL' is not declared"。游戏全局（smallhash / SendRPCToServer /
---   MOD_EQUIPMENT_CONTROL 等）才能裸读，见本文件对 MOD_EQUIPMENT_CONTROL 的使用。
+--   smallhash 等）才能裸读；模组配置改由 require("util/config") 取用。
 --   用 rawget 还能绕开 strict 的 __index，即便 smallhash 缺失也只是取到 nil 而非崩溃。
 local restricted_tag_hashes = {}
 local smallhash_warned = false
@@ -1599,8 +1600,8 @@ end
 
 -- 归并开关：配置 SAME_KIND_MERGE
 function ItemUtil:IsSameKindMergeEnabled()
-    if MOD_EQUIPMENT_CONTROL ~= nil and MOD_EQUIPMENT_CONTROL.MODNAME ~= nil then
-        return GetModConfigData("SAME_KIND_MERGE", MOD_EQUIPMENT_CONTROL.MODNAME) and true or false
+    if Config.MODNAME ~= nil then
+        return GetModConfigData("SAME_KIND_MERGE", Config.MODNAME) and true or false
     end
     return GetModConfigData("SAME_KIND_MERGE") and true or false
 end

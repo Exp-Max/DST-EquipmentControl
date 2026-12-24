@@ -2,6 +2,7 @@
 local InventoryUtil = require "util/inventoryutil"
 local WorldUtil = require "util/worldutil"
 local Say = require "util/say"
+local ConfigUtil = require "util/configutil"
 
 local function Init()
     local tool_wanted = nil
@@ -37,4 +38,4 @@ local function Init()
         end
     end)
 end
-table.insert(MOD_EQUIPMENT_CONTROL.AutoInits, Init)
+ConfigUtil:AddAutoInit(Init)

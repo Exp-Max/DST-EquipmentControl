@@ -1,11 +1,11 @@
 -- 滤镜消除：开关控制游戏各类屏幕覆盖层和后处理效果
 -- 参考: Overlays Disabler (368686576) 和 ColourCube Control (3551241765)
 --
--- 【实时开关】每个滤镜的消除状态由运行时表 MOD_EQUIPMENT_CONTROL.FILTER_STATE[key] 驱动：
+-- 【实时开关】每个滤镜的消除状态由运行时表 FILTER_STATE[key] 驱动（经 ConfigUtil 暴露）：
 --   key=true  => 消除（压制）该滤镜；key=false => 不消除，恢复该效果。
 --   UI（confighud 的“滤镜消除”子项 toggle）实时改这张表 => 即时生效。
 --   默认全部 true（消除），进入游戏即移除所有画面滤镜/覆盖层（干净屏幕）；可逐项 toggle 恢复。
---   API：MOD_EQUIPMENT_CONTROL.IsFilterRemoved(key) / SetFilterRemoved(key, removed)。
+--   API：ConfigUtil:IsFilterRemoved(key) / ConfigUtil:SetFilterRemoved(key, removed)。
 --   （modinfo 里的 FILTER_XXX 配置项保留但不再读取，改由本运行时表 + UI 实时控制。）
 --
 -- 【两类 Hook】游戏把滤镜推给画面的方式分两种，对应两套实时机制（详见各节注释）：
@@ -19,7 +19,8 @@
 --   HUD（screens/playerhud、widgets/*over 等）在 prefabs/player_common.lua 的 ActivateHUD 就已构建，
 --   而 playeractivated 在其后 —— 放进 Init()/AutoInits 注册必然挂不上（playerhud 只建一次）。
 
-local MODNAME = MOD_EQUIPMENT_CONTROL.MODNAME
+local ConfigUtil = require "util/configutil"
+local MODNAME = ConfigUtil.MODNAME
 local IDENTITY_CC = "images/colour_cubes/identity_colourcube.tex"
 
 local NIGHTVISION_CC_FILES = {
@@ -77,7 +78,6 @@ local CC_FILE_KEYS = {
 -- 运行时消除状态表（key=FILTER_XXX，value=bool；默认全部 true => 消除）
 --------------------------------------------------------------------------------
 local FILTER_STATE = {}
-MOD_EQUIPMENT_CONTROL.FILTER_STATE = FILTER_STATE
 
 -- 默认行为：进入游戏即移除（消除）全部画面滤镜/覆盖层，得到干净屏幕。
 -- 运行时仍可逐项 toggle 关闭某条滤镜的消除（恢复对应效果）。
@@ -85,10 +85,10 @@ MOD_EQUIPMENT_CONTROL.FILTER_STATE = FILTER_STATE
 -- 初值从 CONFIG 恢复（默认 true，见 config.lua），因此 HUD 里的逐项开关可持久化。
 local ALL_FILTER_KEYS = require("util/config").FILTER_KEYS
 for _, k in ipairs(ALL_FILTER_KEYS) do
-    FILTER_STATE[k] = MOD_EQUIPMENT_CONTROL.CONFIG[k]
+    FILTER_STATE[k] = ConfigUtil.CONFIG[k]
 end
 
-function MOD_EQUIPMENT_CONTROL.IsFilterRemoved(key)
+local function IsFilterRemoved(key)
     return FILTER_STATE[key] == true
 end
 
@@ -139,7 +139,7 @@ CC_REAPPLY_KEYS.FILTER_INSANITY_CC    = true
 CC_REAPPLY_KEYS.FILTER_LUNACY         = true
 CC_REAPPLY_KEYS.FILTER_COLOURCUBE     = true
 
-function MOD_EQUIPMENT_CONTROL.ReapplyColourCubes()
+local function ReapplyColourCubes()
     local pp = GLOBAL.PostProcessor
     if pp == nil then return end
     for i = 0, 2 do
@@ -190,14 +190,14 @@ local function Memo()
     end
 end
 
-function MOD_EQUIPMENT_CONTROL.SetFilterRemoved(key, removed, persist)
+local function SetFilterRemoved(key, removed, persist)
     removed = removed == true
     if FILTER_STATE[key] == removed then return end
 
     FILTER_STATE[key] = removed == true
     -- persist=false 供演示使用：只改运行时状态，不写进配置
     if persist ~= false then
-        MOD_EQUIPMENT_CONTROL.CONFIG[key] = removed == true   -- 持久化（退出世界时统一落盘）
+        ConfigUtil.CONFIG[key] = removed == true   -- 持久化（退出世界时统一落盘）
     end
 
     local list = REPLAY[key]
@@ -212,7 +212,7 @@ function MOD_EQUIPMENT_CONTROL.SetFilterRemoved(key, removed, persist)
 
     -- 色块类开关：重放最后一次的三层色块参数，让改动当场可见
     if CC_REAPPLY_KEYS[key] then
-        MOD_EQUIPMENT_CONTROL.ReapplyColourCubes()
+        ReapplyColourCubes()
     end
 
     -- 色彩立方总开关：直接起停官方 effect
@@ -298,7 +298,7 @@ end
 -- 来源即 ColourCube Control 的 FX 面板缩略图所用的原版图集（data/images/fx*.xml）。
 -- 色彩立方 / 扭曲 / 泛光 / 暗角等没有「单张静态图」可代表，故不入此表 => 悬停无预览。
 -------------------------------------------------------------------------------
-MOD_EQUIPMENT_CONTROL.FILTER_PREVIEW = {
+local FILTER_PREVIEW = {
     ["FILTER_ICE"]       = { atlas = "images/fx.xml",  tex = "ice_over.tex" },
     ["FILTER_BLOOD"]     = { atlas = "images/fx.xml",  tex = "blood_over.tex" },
     ["FILTER_BEEFBLOOD"] = { atlas = "images/fx.xml",  tex = "beefblood_over.tex" },
@@ -308,6 +308,14 @@ MOD_EQUIPMENT_CONTROL.FILTER_PREVIEW = {
     ["FILTER_GOGGLE"]    = { atlas = "images/fx3.xml", tex = "goggle_over.tex" },
     ["FILTER_FLARE"]     = { atlas = "images/fx4.xml", tex = "flare_over.tex" },
 }
+
+ConfigUtil:SetModuleAPI("filterremover", {
+    FILTER_STATE = FILTER_STATE,
+    IsFilterRemoved = IsFilterRemoved,
+    ReapplyColourCubes = ReapplyColourCubes,
+    SetFilterRemoved = SetFilterRemoved,
+    FILTER_PREVIEW = FILTER_PREVIEW,
+})
 
 if FILTERS_ENABLED then
     ---------------------------------------------------------------------------

@@ -2,7 +2,8 @@ local InventoryUtil = require "util/inventoryutil"
 local ItemUtil = require "util/itemutil"
 local PlayerUtil = require "util/playerutil"
 local FileSystem = require "util/filesystem"
-local KeybindService = MOD_EQUIPMENT_CONTROL.KEYBINDSERVICE
+local Config = require "util/config"
+local KeybindService = Config.KEYBINDSERVICE
 local Say = require "util/say"
 
 -- 自动卸下可修复装备：永久启用
@@ -67,7 +68,7 @@ local ActionController = Class(function(self, inst)
     end)
 
     for category in pairs(Categories) do
-        local conf = GetModConfigData("PREFERRED_" .. category, MOD_EQUIPMENT_CONTROL.MODNAME)
+        local conf = GetModConfigData("PREFERRED_" .. category, Config.MODNAME)
         if conf then
             Preferences.User[category] = conf
         end
@@ -257,7 +258,7 @@ function ActionController:ChangePreferredItem(category, item)
         if self.inst.HUD and self.inst.HUD.controls.inv.buttons then
             self.inst.HUD.controls.inv.buttons:Refresh()
         end
-        Say(("[%s] " .. MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS.PREFERRED_ITEM):format(category, nextItem.name))
+        Say(("[%s] " .. Config.STRINGS.PROMPTS.PREFERRED_ITEM):format(category, nextItem.name))
     end
 end
 
@@ -272,7 +273,7 @@ end
 function ActionController:SetAutoEquipCategory(category)
     if Categories[category].autoequip then
         Preferences.AutoEquipCategory = category
-        Say(string.format(MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS.AUTO_EQUIP_CATEGORY, category))
+        Say(string.format(Config.STRINGS.PROMPTS.AUTO_EQUIP_CATEGORY, category))
     end
 end
 
@@ -289,7 +290,7 @@ function ActionController:UseItem(item)
                 else
                     Say(
                         string.format(
-                            MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS.CANNOT_UNEQUIP,
+                            Config.STRINGS.PROMPTS.CANNOT_UNEQUIP,
                             invItem.name
                         )
                     )
@@ -320,7 +321,7 @@ function ActionController:AddTempItem(category, item)
     if self.inst.HUD and self.inst.HUD.controls.inv.buttons then
         self.inst.HUD.controls.inv.buttons:Refresh()
     end
-    Say(string.format(MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS.TEMP_ITEM_ADDED, item.name, category))
+    Say(string.format(Config.STRINGS.PROMPTS.TEMP_ITEM_ADDED, item.name, category))
     return true
 end
 
@@ -343,7 +344,7 @@ function ActionController:RemoveTempItem(category, item)
     if self.inst.HUD and self.inst.HUD.controls.inv.buttons then
         self.inst.HUD.controls.inv.buttons:Refresh()
     end
-    Say(string.format(MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS.TEMP_ITEM_REMOVED, item.name))
+    Say(string.format(Config.STRINGS.PROMPTS.TEMP_ITEM_REMOVED, item.name))
     return true
 end
 

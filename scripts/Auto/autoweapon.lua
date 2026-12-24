@@ -54,7 +54,7 @@ local function MakeTagTrigger(config_key)
     local cfg = TARGET_TAGS[config_key]
     local exclude = cfg.exclude or TARGET_EXCLUDE_DEFAULT
     return function(target)
-        if not MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.WEAPONS then return false end
+        if not ConfigUtil.AUTO_EQUIP.WEAPONS then return false end
         if MatchAnyTag(target, exclude) then return false end
         return MatchAnyTag(target, cfg.include)
     end
@@ -69,7 +69,7 @@ local BugzapperTrigger = MakeTagTrigger("INSECT")
 -- [MOD]永不妥协 - 沃托克斯亲和触发器
 local function WortoxAllegianceTrigger(target)
     -- 快速失败检查：全局自动装备开关未开启
-    if not MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.WEAPONS then
+    if not ConfigUtil.AUTO_EQUIP.WEAPONS then
         return false
     end
 
@@ -171,7 +171,7 @@ end
 -- end
 
 local function WeaponTrigger(target)
-    return MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.WEAPONS
+    return ConfigUtil.AUTO_EQUIP.WEAPONS
         -- and not IsRiding()
         and not IsRangeWeaponEquipped()
         and not IsStaffWeaponEquipped()
@@ -198,9 +198,7 @@ end
 -- 自动选到弹弓候选时复用手动右键装备的同一条前置链（判定 + 童心勋章组）
 local function PrepareSlingshotMedal(weapon)
     if not weapon or not ItemUtil:IsSlingshot(weapon) then return end
-    local mec = rawget(_G, "MOD_EQUIPMENT_CONTROL")
-    local prepare = mec and mec.PrepareSlingshotEquip
-    if prepare then prepare(weapon, "use") end
+    ConfigUtil:PrepareSlingshotEquip(weapon, "use")
 end
 
 -- 基础武器装备函数（必须放在其他装备函数之前）
@@ -300,7 +298,7 @@ local function MountedRangedTrigger(_)
     local ac = PlayerUtil:GetComponent("actioncontroller")
     local target = ac and ac:GetItemFromCategory("WEAPONS")
     local equipped = InventoryUtil:GetEquippedItem(EQUIPSLOTS.HANDS)
-    return MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.WEAPONS
+    return ConfigUtil.AUTO_EQUIP.WEAPONS
         and PlayerUtil:IsRiding()
         and target ~= equipped
 end
@@ -366,7 +364,7 @@ local function Init()
         -- 强制攻击(CTRL+F/CTRL+左键)表示玩家明确意图攻击当前指向目标，
         -- 此时若原版索敌返回 nil，补一次不限定 _combat 标签的搜索。
         local target = nil
-        if retarget == nil and MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.WEAPONS then
+        if retarget == nil and ConfigUtil.AUTO_EQUIP.WEAPONS then
             local combat = PlayerUtil:GetCombat()
             local saved_range = combat._attackrange:value()
             combat._attackrange:set(math.max(saved_range, 16))

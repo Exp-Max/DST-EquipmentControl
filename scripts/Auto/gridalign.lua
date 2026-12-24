@@ -32,15 +32,13 @@
 --   另：船上以平台中心为吸附原点（官方 placer 只处理旋转，不处理吸附原点）
 -------------------------------------------------------------------------------
 
-local MEC = GLOBAL.MOD_EQUIPMENT_CONTROL
-if MEC == nil or MEC.CONFIG == nil then return end
-local CONFIG = MEC.CONFIG
+local ConfigUtil = require("util/configutil")
+local CONFIG = ConfigUtil.CONFIG
 
 local GAU = require("util/gridalignutil")
 local ItemUtil = require("util/itemutil")
 local PlayerUtil = require("util/playerutil")
-local ConfigUtil = require("util/configutil")
-MEC.GridAlignUtil = GAU   -- 挂到 MOD_EQUIPMENT_CONTROL，供其它模块复用
+ConfigUtil:SetModuleAPI("gridalign", { GridAlignUtil = GAU })  -- 供其它模块复用
 
 -- 锄地网格档位（互斥）：0=关 / 1=2x2 / 2=3x3 / 3=4x4 / 4=六边形。
 -- 总开关一关立即返回 0，不留任何吸附/标记残留。
@@ -869,7 +867,7 @@ end
 -------------------------------------------------------------------------------
 -- 7. 供 confighud 实时开关刷新（重建动作集 / 插撤官方档位）
 -------------------------------------------------------------------------------
-MEC.RefreshGridAlign = function()
+local function RefreshGridAlign()
     BuildSnapActionSet()
     -- 锄地档位可能在手持种子时切换；重跑当前 deployplacer 的 SetBuilder，
     -- 及时开启或恢复种子专用的轴对齐与标记逻辑。
@@ -892,3 +890,8 @@ MEC.RefreshGridAlign = function()
     HideFarmMarks()
     farm_shown_mode = nil
 end
+
+ConfigUtil:SetModuleAPI("gridalign", {
+    GridAlignUtil = GAU,
+    RefreshGridAlign = RefreshGridAlign,
+})

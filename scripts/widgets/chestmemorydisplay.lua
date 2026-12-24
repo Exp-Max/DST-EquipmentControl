@@ -4,7 +4,7 @@ local Image = require "widgets/image"
 local ImageButton = require "widgets/imagebutton"
 local InvSlot = require "widgets/itemslot"
 
-local CONFIG = MOD_EQUIPMENT_CONTROL.CONFIG
+local CONFIG = require("util/config").CONFIG
 local InventoryUtil = require "util/inventoryutil"
 local WorldUtil = require "util/worldutil"
 local CameraUtil = require "util/camerautil"
@@ -580,7 +580,7 @@ end
 
 --============================================================================
 -- 箱子记忆 widget 集合管理
--- 实现集中在本文件；状态表由对接层通过 BindState 注入（即 MOD_EQUIPMENT_CONTROL.CM），
+-- 实现集中在本文件；状态表由对接层通过 BindState 注入（即 ConfigUtil:GetChestMemoryAPI()），
 -- 因此 CM.chest / CM.chestwidgets / self.ms 等既有访问方式全部保持不变。
 --============================================================================
 local state = nil

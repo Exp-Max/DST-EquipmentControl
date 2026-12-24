@@ -10,6 +10,7 @@
 local InventoryUtil = require "util/inventoryutil"
 local ItemUtil = require "util/itemutil"
 local Say = require "util/say"
+local ConfigUtil = require "util/configutil"
 
 -- ==========================================
 -- 配置
@@ -181,7 +182,7 @@ local function HandlePendingResult(item, itemName)
         rs.slowUntil = GetTime() + FUEL_SLOW_INTERVAL
         return true
     end
-    Say(string.format(MOD_EQUIPMENT_CONTROL.STRINGS.AUTO_REPAIR_ITEM.RETRY, itemName, rs.sendFails))
+    Say(string.format(ConfigUtil.STRINGS.AUTO_REPAIR_ITEM.RETRY, itemName, rs.sendFails))
     return false
 end
 
@@ -203,10 +204,10 @@ local function RegisterRetryTask(item, tryFn)
     end
     local saidRepairing = false
     if retry == "sent" then
-        Say(string.format(MOD_EQUIPMENT_CONTROL.STRINGS.AUTO_REPAIR_ITEM.REPAIRING, itemName))
+        Say(string.format(ConfigUtil.STRINGS.AUTO_REPAIR_ITEM.REPAIRING, itemName))
         saidRepairing = true
     elseif retry == false then
-        Say(string.format(MOD_EQUIPMENT_CONTROL.STRINGS.AUTO_REPAIR_ITEM.REPAIRING, itemName))
+        Say(string.format(ConfigUtil.STRINGS.AUTO_REPAIR_ITEM.REPAIRING, itemName))
         ThePlayer:PushEvent("ec_fuel_added", { item = item })
         return
     end
@@ -237,7 +238,7 @@ local function RegisterRetryTask(item, tryFn)
             return
         end
         if retry == false then
-            Say(string.format(MOD_EQUIPMENT_CONTROL.STRINGS.AUTO_REPAIR_ITEM.REPAIRING, itemName))
+            Say(string.format(ConfigUtil.STRINGS.AUTO_REPAIR_ITEM.REPAIRING, itemName))
             CancelRetryTask(item)
             ThePlayer:PushEvent("ec_fuel_added", { item = item })
             return
@@ -247,7 +248,7 @@ local function RegisterRetryTask(item, tryFn)
             rs.waitStart = nil
             if not rs.saidRepairing then
                 rs.saidRepairing = true
-                Say(string.format(MOD_EQUIPMENT_CONTROL.STRINGS.AUTO_REPAIR_ITEM.REPAIRING, itemName))
+                Say(string.format(ConfigUtil.STRINGS.AUTO_REPAIR_ITEM.REPAIRING, itemName))
             end
             return
         end
@@ -267,7 +268,7 @@ local function RegisterRetryTask(item, tryFn)
             if not rs.wasInterrupted then
                 rs.wasInterrupted = true
                 rs.waitStart = nil
-                Say(string.format(MOD_EQUIPMENT_CONTROL.STRINGS.AUTO_REPAIR_ITEM.INTERRUPTED, itemName))
+                Say(string.format(ConfigUtil.STRINGS.AUTO_REPAIR_ITEM.INTERRUPTED, itemName))
             end
             return
         end

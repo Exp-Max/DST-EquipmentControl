@@ -12,7 +12,7 @@
 --     GetGroundItems / GetNearbyCreatures 列出附近实体，点击即 Toggle*。
 --============================================================================
 
-local MOD_EQUIPMENT_CONTROL = GLOBAL.MOD_EQUIPMENT_CONTROL
+local ConfigUtil            = require "util/configutil"
 local FileSystem            = require "util/filesystem"
 local TintService           = require "util/tintservice"
 local TheSim                = GLOBAL.TheSim
@@ -26,7 +26,7 @@ local UpvalueHacker    = require "util/upvaluehacker"
 local PlayerController = require "components/playercontroller"
 local Namemap          = require "util/blueprint_namemap"
 
-local KeybindService      = MOD_EQUIPMENT_CONTROL.KEYBINDSERVICE
+local KeybindService      = ConfigUtil.KEYBINDSERVICE
 local EQUIPSLOTS          = GLOBAL.EQUIPSLOTS
 local ACTIONS             = GLOBAL.ACTIONS
 local CanEntitySeeTarget  = GLOBAL.CanEntitySeeTarget
@@ -170,9 +170,9 @@ end
 -------------------------------------------------------------------------------
 -- 自动拾取引擎（原 filterpickup.lua 整体并入）
 -------------------------------------------------------------------------------
-local PRIORITIZE_VALUABLE    = MOD_EQUIPMENT_CONTROL.CONFIG.PRIOTIZE_VALUABLE_ITEMS
-local IGNORE_KNOWN_BLUEPRINT = MOD_EQUIPMENT_CONTROL.CONFIG.IGNORE_KNOWN_BLUEPRINT
-local MEAT_MODE              = MOD_EQUIPMENT_CONTROL.CONFIG.MEAT_PRIORITIZATION_MODE
+local PRIORITIZE_VALUABLE    = ConfigUtil.CONFIG.PRIOTIZE_VALUABLE_ITEMS
+local IGNORE_KNOWN_BLUEPRINT = ConfigUtil.CONFIG.IGNORE_KNOWN_BLUEPRINT
+local MEAT_MODE              = ConfigUtil.CONFIG.MEAT_PRIORITIZATION_MODE
 
 local PrioritizedPickups = {
     greengem                        = .5,  --绿宝石
@@ -265,7 +265,7 @@ end
 -- =========================================================================
 
 local function ActionsBlockEnabled()
-    return MOD_EQUIPMENT_CONTROL.CONFIG.ACTIONS_BLOCK == true
+    return ConfigUtil.CONFIG.ACTIONS_BLOCK == true
 end
 
 -- 命中规则：act.target 满足条件且动作是 action 时屏蔽
@@ -401,7 +401,7 @@ end
 local function SetMeatModeByIndex(idx)
     currentMeatPrioritizationMode = idx
     MEAT_MODE = meatModes[idx]
-    MOD_EQUIPMENT_CONTROL.CONFIG.MEAT_PRIORITIZATION_MODE = MEAT_MODE   -- 持久化
+    ConfigUtil.CONFIG.MEAT_PRIORITIZATION_MODE = MEAT_MODE   -- 持久化
 end
 
 -- 存档里的值若不在档位表内（旧版本残留/手工改过），回落到第一档，
@@ -414,22 +414,23 @@ KeybindService:AddKey("MEAT_PRIORITIZATION_MODE", function()
     local nextIdx = currentMeatPrioritizationMode % #meatModes + 1
     SetMeatModeByIndex(nextIdx)
 
-    Say(string.format(MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS.MEAT_MODE, MEAT_MODE))
+    Say(string.format(ConfigUtil.STRINGS.PROMPTS.MEAT_MODE, MEAT_MODE))
 end)
 
 -------------------------------------------------------------------------------
 -- 对外挂载
 -------------------------------------------------------------------------------
-MOD_EQUIPMENT_CONTROL.AUTOFILTER = {
-    IsPickup           = IsPickup,
-    TogglePickup       = TogglePickup,
-    IsAttack           = IsAttack,
-    ToggleAttack       = ToggleAttack,
-    GetGroundItems     = GetGroundItems,
-    GetNearbyCreatures = GetNearbyCreatures,
-}
-
--- 暴露肉类优先模式，供 confighud 的"肉类优先"按钮显示当前档位
-MOD_EQUIPMENT_CONTROL.GetMeatMode = function()
-    return ({ DISABLED = "禁用", FIRST = "优先", LAST = "置后", IGNORE = "忽略" })[MEAT_MODE] or MEAT_MODE
-end
+ConfigUtil:SetModuleAPI("autofilter", {
+    AUTOFILTER = {
+        IsPickup           = IsPickup,
+        TogglePickup       = TogglePickup,
+        IsAttack           = IsAttack,
+        ToggleAttack       = ToggleAttack,
+        GetGroundItems     = GetGroundItems,
+        GetNearbyCreatures = GetNearbyCreatures,
+    },
+    -- 暴露肉类优先模式，供 confighud 的"肉类优先"按钮显示当前档位
+    GetMeatMode = function()
+        return ({ DISABLED = "禁用", FIRST = "优先", LAST = "置后", IGNORE = "忽略" })[MEAT_MODE] or MEAT_MODE
+    end,
+})

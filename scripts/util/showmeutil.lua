@@ -292,6 +292,30 @@ function ShowMeUtil.ContainerHas(inst, prefab)
     return t[key] ~= nil
 end
 
+-- 箱子内容（finder 口径）：返回 (contents, exact)。
+-- 仅存在性（exact=false），值为 true：Show Me 的 ShowMe_chest_table 优先，
+-- 其次 Dumb Stats 的 _chest_highlight（每行一个 prefab）。无数据返回 nil。
+function ShowMeUtil.GetChestContents(inst)
+    if inst == nil then return nil, false end
+    local t = inst.ShowMe_chest_table
+    if type(t) == "table" then
+        local out = {}
+        for prefab in pairs(t) do out[prefab] = true end
+        if next(out) ~= nil then return out, false end
+    end
+
+    local nv = inst._chest_highlight
+    if nv ~= nil and nv.value ~= nil then
+        local s = nv:value()
+        if type(s) == "string" then
+            local out = {}
+            for prefab in string.gmatch(s, "[^\n]+") do out[prefab] = true end
+            if next(out) ~= nil then return out, false end
+        end
+    end
+    return nil, false
+end
+
 --------------------------------------------------------------------------------
 -- Init：注册网络监听（仅 mod 环境调用一次；写入 cache，供所有模块共享）
 

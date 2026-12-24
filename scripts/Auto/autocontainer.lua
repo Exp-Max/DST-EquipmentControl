@@ -34,9 +34,10 @@ local Say           = require "util/say"
 local CameraUtil    = require "util/camerautil"
 local ActionUtil    = require "util/actionutil"
 local Containers    = require "containers"
+local ConfigUtil    = require "util/configutil"
 
-local CONFIG = MOD_EQUIPMENT_CONTROL.CONFIG
-local MODNAME = MOD_EQUIPMENT_CONTROL.MODNAME
+local CONFIG = ConfigUtil.CONFIG
+local MODNAME = ConfigUtil.MODNAME
 
 --============================================================================
 -- PART 1: 自动容器收集（糖果袋 / 种子袋）
@@ -364,7 +365,7 @@ local function CycleChestMemoryDisplay()
         AddChestDisplayToNearbyChests()
     end
 
-    local strings = MOD_EQUIPMENT_CONTROL.STRINGS
+    local strings = ConfigUtil.STRINGS
     Say(string.format(strings.PROMPTS.CHEST_MEMORY_DISPLAY_MODE,
         strings.CHEST_MEMORY_DISPLAY[string.upper(mode)] or mode))
 end
@@ -439,7 +440,7 @@ end
 
 local function SetChestMemoryEnabled(enabled)
     if enabled then
-        MOD_EQUIPMENT_CONTROL.InitChestMemory()
+        ConfigUtil:InitChestMemory()
     else
         CM:SaveData()
         CM:RemoveAllWidgets()
@@ -474,19 +475,33 @@ local function CM_GetContainerPrefabAndPos(chest)
     return prefab, x, z, chest_type
 end
 
-local function CM_GetMemoryContents(chest)
+-- 三层查找记忆槽位：已开容器读 live replica → widget 快照 → 持久化快照（开箱→关箱时刷新）。
+-- 返回 (slots, known)；known=false 表示从未被 EC 记忆过，slots 为空表。
+-- CM_GetMemoryContents / CM_GetMemoryCounts 共用此底层，避免重复三层查找。
+local function CM_GetMemorySlots(chest)
+    if chest == nil or not chest:IsValid() then return {}, false end
     if InventoryUtil:IsContainerOpenedBy(chest) then
         local container = InventoryUtil:GetContainerReplica(chest)
-        return container and container:GetItems() or {}
+        return container and container:GetItems() or {}, true
     end
     local widget = CM.chest and CM.chest[chest]
     if widget and widget.GetItems then
-        return widget:GetItems() or {}
+        local items = widget:GetItems()
+        if items ~= nil and next(items) ~= nil then
+            return items, true
+        end
+        -- widget 存在但快照为空：可能是「记得是空箱」也可能是尚未记录，继续查持久化记忆
     end
     local prefab, x, z, chest_type = CM_GetContainerPrefabAndPos(chest)
-    if not prefab then return {} end
+    if not prefab then return {}, false end
     local info = CM:GetData(prefab, x, z, chest_type)
-    return info.contents or {}
+    if info == nil or info.contents == nil then return {}, false end
+    return info.contents, true
+end
+
+local function CM_GetMemoryContents(chest)
+    local slots = CM_GetMemorySlots(chest)
+    return slots
 end
 
 local function CM_ContainerHasItem(chest, target_prefab)
@@ -499,6 +514,26 @@ local function CM_ContainerHasItem(chest, target_prefab)
         end
     end
     return false
+end
+
+-- 汇总箱子记忆为 { [prefab] = count }（精确数量），供 autocraft 等模块读取附近箱子内容。
+-- 第二返回值 known=false 表示该箱子从未被 EC 记忆过，调用方应退回 Insight / Show Me。
+local function CM_GetMemoryCounts(chest)
+    local slots, known = CM_GetMemorySlots(chest)
+    if not known then return nil, false end
+    local counts = {}
+    for _, slot in pairs(slots) do
+        if slot ~= nil and slot.prefab ~= nil then
+            local n = 1
+            if slot.stacksize ~= nil then
+                n = slot.stacksize
+            elseif slot.replica ~= nil and slot.replica.stackable ~= nil then
+                n = InventoryUtil:GetStackSize(slot)
+            end
+            counts[slot.prefab] = (counts[slot.prefab] or 0) + n
+        end
+    end
+    return counts, true
 end
 
 -- 容器能否再接收指定 prefab：
@@ -1011,13 +1046,17 @@ local function InitChestMemory()
     -- 数据保存和卸载由稳定的世界事件回调统一处理，避免重复注册匿名函数。
 end
 
--- 提供给 confighud 的切换函数
-MOD_EQUIPMENT_CONTROL.CycleChestMemoryDisplay = CycleChestMemoryDisplay
-MOD_EQUIPMENT_CONTROL.SetChestMemoryEnabled = SetChestMemoryEnabled
-MOD_EQUIPMENT_CONTROL.InitChestMemory = InitChestMemory
-MOD_EQUIPMENT_CONTROL.CM = CM
 -- 供烹饪面板复用「按 prefab 从附近容器取物」；函数不使用 self，走点号调用
-MOD_EQUIPMENT_CONTROL.CM.FindAndRetrieve = CM_FindAndRetrieve
+CM.FindAndRetrieve = CM_FindAndRetrieve
+-- 供 autocraft 读取附近箱子记忆内容；函数不使用 self，走点号调用
+CM.GetMemoryCounts = CM_GetMemoryCounts
+-- 提供给 confighud 的切换函数与箱子记忆状态表，统一注册到 ConfigUtil
+local autocontainer_api = {
+    CycleChestMemoryDisplay = CycleChestMemoryDisplay,
+    SetChestMemoryEnabled = SetChestMemoryEnabled,
+    InitChestMemory = InitChestMemory,
+    CM = CM,
+}
 
 --============================================================================
 -- 快速移动 / 连续丢弃（原 scripts/Auto/quickmove.lua 已并入本文件）
@@ -1163,8 +1202,8 @@ end)
 -- InitQuickMove() — 填充 State，设置 replica 包装（原 quickmove.lua 的 Init）
 -- =========================================================================
 local function InitQuickMove()
-    local batchEnabled = GetModConfigData("QUICK_ACTION_BATCHMOVE", MOD_EQUIPMENT_CONTROL.MODNAME)
-    local repeatEnabled = GetModConfigData("QUICK_ACTION_REPEATDROP", MOD_EQUIPMENT_CONTROL.MODNAME)
+    local batchEnabled = GetModConfigData("QUICK_ACTION_BATCHMOVE", MODNAME)
+    local repeatEnabled = GetModConfigData("QUICK_ACTION_REPEATDROP", MODNAME)
     if not (batchEnabled or repeatEnabled) then return end
 
     State.batch_enabled = batchEnabled
@@ -1300,7 +1339,7 @@ local function InitQuickMove()
     State.enabled = true
 end
 
--- 原 quickmove.lua 末尾的 table.insert(MOD_EQUIPMENT_CONTROL.AutoInits, Init) 已移除：
+-- 原 quickmove.lua 末尾的 ConfigUtil:AddAutoInit(Init) 已移除：
 -- 初始化改由下方统一 Init 调用 InitQuickMove()。
 
 --============================================================================
@@ -1345,4 +1384,5 @@ local function Init()
     InitChestMemory()
 end
 
-MOD_EQUIPMENT_CONTROL.AutoContainerInit = Init
+autocontainer_api.Init = Init
+ConfigUtil:SetModuleAPI("autocontainer", autocontainer_api)

@@ -204,14 +204,14 @@ local function StopDarkSoulAuto()
 end
 
 -- 配置面板关闭「黑暗灵魂自动」时同步打断在途线程，不等当前动作走完
-MOD_EQUIPMENT_CONTROL.StopDarkSoulAuto = StopDarkSoulAuto
+local quickactions_api = { StopDarkSoulAuto = StopDarkSoulAuto }
 
 local function IsDarkSoul(target)
     return target ~= nil and target.prefab == "rage_krampus_soul"
 end
 
 local function IsDarkSoulAutoEnabled()
-    return MOD_EQUIPMENT_CONTROL.CONFIG["QUICK_ACTION_MEDAL_SOUL_AUTO"]
+    return ConfigUtil.CONFIG["QUICK_ACTION_MEDAL_SOUL_AUTO"]
 end
 
 -- 玩家是否正在自主移动（WASD/鼠标行走）由 PlayerUtil:IsMoving() 提供（已下沉到 playerutil）。
@@ -637,7 +637,7 @@ local MedalQuickActionDefs = {
 -- 单条定义试算：满足全部前置则返回"先装备勋章再执行"的动作，否则 nil
 -- position：无实体目标的动作（如种子播种）用它作落点并写入 action point
 local function TryMedalQuickAction(self, target, def, api, force_hud, position)
-    if MOD_EQUIPMENT_CONTROL.CONFIG[def.config] == false then
+    if ConfigUtil.CONFIG[def.config] == false then
         return nil
     end
     if def.conditionfn and not def.conditionfn() then
@@ -894,7 +894,7 @@ end
 
 -- @TODO Move this logic
 for config in pairs(QuickActions) do
-    if not MOD_EQUIPMENT_CONTROL.CONFIG[config] then
+    if not ConfigUtil.CONFIG[config] then
         QuickActions[config] = nil
     end
 end
@@ -995,7 +995,9 @@ local function GetRMBOverride(self, position, target)
             -- 其它有实体目标的 def 因 target==nil 被 TryMedalQuickAction 挡掉，不会误命中。
             local rmb_override = GetQuickAction(self, target, position)
             if rmb_override then
-                return rmb_override
+                -- 把实际用于试算的落点一并返回：官方 OnUpdate 调 DoGetMouseActions() 不传参，
+                -- 调用方拿到的 position 是 nil，网格标记必须用这里补出的落点。
+                return rmb_override, position
             end
         end
     end
@@ -1261,7 +1263,9 @@ local function MakeMedalItemHandler(action, itemfn, medal_tag, kinds)
     end
 
     local function ItemActionsModifier(actions, item, owner)
-        if prefabs then return nil end
+        -- action==nil 为"仅切勋章"模式，不修改动作表；不能用未在作用域定义的
+        -- 全局 prefabs 判断（会被其它模组污染成非 nil，导致所有修饰器恒 return nil）。
+        if action == nil then return nil end
         if not (item and itemfn(item)) then return nil end
         local pc, medalAct = GetMedalAct(item)
         if pc == nil then return nil end
@@ -1353,7 +1357,8 @@ end
 local PrepareBookRead, BookReadActionsModifier = MakeMedalItemHandler("READ", function(item) return ItemUtil:IsBook(item) end)
 local PrepareSlingshotEquip, SlingshotEquipActionsModifier = MakeMedalItemHandler("EQUIP", function(item) return ItemUtil:IsSlingshot(item) end)
 -- 导出给自动武器候选复用手动装备的同一条前置链（判定 + 童心勋章组）
-MOD_EQUIPMENT_CONTROL.PrepareSlingshotEquip = PrepareSlingshotEquip
+quickactions_api.PrepareSlingshotEquip = PrepareSlingshotEquip
+ConfigUtil:SetModuleAPI("quickactions", quickactions_api)
 -- 吃调味料：本源主厨就位后右键调料为"吃"（空手物品栏通道）
 local PrepareEatSpices, EatSpicesActionsModifier = MakeMedalItemHandler("MEDAL_EAT_SPICES", IsEdibleSpice)
 local PrepareBellRing = MakeMedalItemHandler(nil, function(item) return item and item:HasTag("bell") end, "naughtymedal")
@@ -1477,7 +1482,7 @@ local function Init()
             end
         end
         if ActionUtil:IsEmptyClickAction(rmb) then
-            local rmb_override = GetRMBOverride(self, position, target)
+            local rmb_override, rmb_position = GetRMBOverride(self, position, target)
             if rmb_override then
                 local id = ActionUtil:GetActionId(rmb_override)
                 local lmb_id = ActionUtil:GetActionId(lmb)
@@ -1487,10 +1492,11 @@ local function Init()
                     return lmb, rmb
                 end
                 -- 地面栽种：仅种子 def 置位种植网格标记，薇机人等部署物不显示农田网格。
-                if rmb_override.show_farm_grid and position ~= nil then
+                -- 用 GetRMBOverride 补齐后的落点，不能用本函数的 position（官方 OnUpdate 调用时恒为 nil）。
+                if rmb_override.show_farm_grid and rmb_position ~= nil then
                     local active = InventoryUtil:GetActiveItem()
                     ConfigUtil:SetPlantGridPoint({
-                        x = position.x, z = position.z,
+                        x = rmb_position.x, z = rmb_position.z,
                         guid = active ~= nil and active.GUID or nil,
                     })
                 end

@@ -10,6 +10,7 @@ local PlayerUtil    = require "util/playerutil"
 local WorldUtil     = require "util/worldutil"
 local Say           = require "util/say"
 local InventoryEventService = require "util/inventoryeventservice"
+local Config = require "util/config"
 local Autorepair    = require("Auto/autorepair")
 
 -- ==========================================
@@ -126,7 +127,7 @@ local function AutoUnequipPeriodicTask(item, eslot)
                 InventoryUtil:Unequip(item)
                 CancelAutoUnequip(item)
             else
-                t.message = MOD_EQUIPMENT_CONTROL.STRINGS.AUTO_UNEQUIP_ITEM.DROP
+                t.message = Config.STRINGS.AUTO_UNEQUIP_ITEM.DROP
                 InventoryUtil:ReturnActiveItem()
             end
         end
@@ -145,7 +146,7 @@ local function StartAutoUnequipTask(item)
         local t =
         {
             start   = GetTime(),
-            message = MOD_EQUIPMENT_CONTROL.STRINGS.AUTO_UNEQUIP_ITEM.UNEQUIP,
+            message = Config.STRINGS.AUTO_UNEQUIP_ITEM.UNEQUIP,
         }
         t.task = item:DoPeriodicTask(1, AutoUnequipPeriodicTask, 0, ItemUtil:GetEquipSlot(item))
         t.onremove = function() CancelAutoUnequip(item, true) end

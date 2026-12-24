@@ -1,6 +1,7 @@
 local InventoryUtil = require "util/inventoryutil"
 local InventoryEventService = require "util/inventoryeventservice"
 local PlayerUtil = require "util/playerutil"
+local ConfigUtil = require "util/configutil"
 
 -- 防抖：主库存获得新 prefab 物品时 itemget 与 gotnewitem 都会触发，
 -- 且进食后 currenthunger 网络同步有延迟，避免一次获得食物连续吃两个
@@ -8,7 +9,7 @@ local EAT_DEBOUNCE = 1
 local last_eat_time = 0
 
 local function TryEat(classified)
-    if not MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.FOOD then
+    if not ConfigUtil.AUTO_EQUIP.FOOD then
         return
     end
     if classified == nil or classified._parent == nil then
@@ -40,7 +41,7 @@ local function TryEat(classified)
     -- 珍贵食物（象鼻/蜂王浆/曼德拉草…）不自动吃。categories.lua 的 FOOD 分类已排除它们，
     -- 但用户偏好直选（Preferences.User）会绕过分类判定，故此处再拦一次作为双保险；
     -- 手动路径则由 eatconfirmation 要求按住确认键才能吃。
-    local special = MOD_EQUIPMENT_CONTROL ~= nil and MOD_EQUIPMENT_CONTROL.SPECIALFOOD or nil
+    local special = ConfigUtil.SPECIALFOOD
     if special ~= nil and special[item.prefab] then
         return
     end

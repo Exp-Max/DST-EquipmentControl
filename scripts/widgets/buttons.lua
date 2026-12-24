@@ -2,6 +2,7 @@ local Widget = require "widgets/widget"
 local Image = require "widgets/image"
 local ItemButton = require "widgets/itembutton"
 local InventoryEventService = require "util/inventoryeventservice"
+local Config = require "util/config"
 
 local ContainerWidget = require "widgets/containerwidget"
 if ContainerWidget then
@@ -116,7 +117,7 @@ end
 function Buttons:UpdateAutoEquipIndicator()
     for _, button in pairs(self.buttons) do
         local category = button:GetCategory()
-        local isGreen = MOD_EQUIPMENT_CONTROL.AUTO_EQUIP[category]
+        local isGreen = Config.AUTO_EQUIP[category]
         button:SetAutoEquipEnabled(isGreen)
     end
 end

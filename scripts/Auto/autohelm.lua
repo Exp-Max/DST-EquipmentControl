@@ -130,7 +130,7 @@ local function Init()
     -- 关闭自动护甲 → 停止轮询并清状态，autocloth 立即重新评估把衣物顶上（见 autocloth 的
     -- autoequeiptoggled 处理），无需任何轮询。
     local function EvaluateThreat()
-        if not (MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.ARMORHAT or MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.ARMORBODY) then
+        if not (ConfigUtil.AUTO_EQUIP.ARMORHAT or ConfigUtil.AUTO_EQUIP.ARMORBODY) then
             return
         end
 
@@ -146,9 +146,9 @@ local function Init()
 
         -- 头部护甲可就位时保命已够，不再顶掉身体衣物；仅头部没有护甲时才用身体护甲兜底保命
         -- （例如无光环境下头部唯一光源不可覆盖）。身体护甲/身体衣物都不占背包。
-        local headArmorReady = MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.ARMORHAT
+        local headArmorReady = ConfigUtil.AUTO_EQUIP.ARMORHAT
             and ProcessArmorSlot("ARMORHAT", hasActive)
-        if MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.ARMORBODY and not headArmorReady then
+        if ConfigUtil.AUTO_EQUIP.ARMORBODY and not headArmorReady then
             ProcessArmorSlot("ARMORBODY", hasActive)
         end
     end
@@ -173,7 +173,7 @@ local function Init()
 
     ThePlayer:ListenForEvent("autoequeiptoggled", function(_, data)
         if data and (data.category == "ARMORHAT" or data.category == "ARMORBODY") then
-            if MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.ARMORHAT or MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.ARMORBODY then
+            if ConfigUtil.AUTO_EQUIP.ARMORHAT or ConfigUtil.AUTO_EQUIP.ARMORBODY then
                 StartSlowPoll()
                 EvaluateThreat()
             else
@@ -187,7 +187,7 @@ local function Init()
         end
     end)
 
-    if MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.ARMORHAT or MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.ARMORBODY then
+    if ConfigUtil.AUTO_EQUIP.ARMORHAT or ConfigUtil.AUTO_EQUIP.ARMORBODY then
         StartSlowPoll()
         EvaluateThreat()
     end

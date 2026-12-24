@@ -1,7 +1,7 @@
 local InventoryUtil = require "util/inventoryutil"
 local PlayerUtil = require "util/playerutil"
 local ActionUtil = require "util/actionutil"
-local MOD_EQUIPMENT_CONTROL = GLOBAL.MOD_EQUIPMENT_CONTROL
+local ConfigUtil = require "util/configutil"
 local TheInput = GLOBAL.TheInput
 local EQUIPSLOTS = GLOBAL.EQUIPSLOTS
 local TheNet = GLOBAL.TheNet
@@ -47,21 +47,21 @@ local function buildPriorityTables()
     tagToPriority = { player = 0 }
     hasActiveFilters = false
 
-    if MOD_EQUIPMENT_CONTROL.CONFIG.FORCE_INSPECT_PLAYERS then
+    if ConfigUtil.CONFIG.FORCE_INSPECT_PLAYERS then
         funcToPriority.player = function()
             return PlayerUtil:IsControlPressed(GLOBAL.CONTROL_FORCE_INSPECT) and 1 or -1
         end
         hasActiveFilters = true
     end
 
-    if MOD_EQUIPMENT_CONTROL.CONFIG.ORANGESTAFF_MOUSETHROUGH then
+    if ConfigUtil.CONFIG.ORANGESTAFF_MOUSETHROUGH then
         funcToPriority.wall = function()
             return isEquipped("orangestaff") and -1 or 1
         end
         hasActiveFilters = true
     end
 
-    if MOD_EQUIPMENT_CONTROL.CONFIG.YELLOWSTAFF_MOUSETHROUGH then
+    if ConfigUtil.CONFIG.YELLOWSTAFF_MOUSETHROUGH then
         local f = function()
             return isEquipped("yellowstaff") and -1 or 1
         end
@@ -70,7 +70,7 @@ local function buildPriorityTables()
         hasActiveFilters = true
     end
 
-    if MOD_EQUIPMENT_CONTROL.CONFIG.FLYING_BIRDS_MOUSETHROUGH then
+    if ConfigUtil.CONFIG.FLYING_BIRDS_MOUSETHROUGH then
         tagToPriority.flight = -1
         hasActiveFilters = true
     end

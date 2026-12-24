@@ -3,7 +3,8 @@ local InventoryUtil = require "util/inventoryutil"
 local PriorityUtil = require "util/priorityutil"
 local SortUtil = require "util/sortutil"
 local Say = require("util/say")
-local KeybindService = MOD_EQUIPMENT_CONTROL.KEYBINDSERVICE
+local Config = require "util/config"
+local KeybindService = Config.KEYBINDSERVICE
 
 local Settings =
 {
@@ -51,7 +52,7 @@ end
 
 local function SetSettings()
     for i = 1, #Settings do
-        Settings[Settings[i]] = GetModConfigData(Settings[i], MOD_EQUIPMENT_CONTROL.MODNAME)
+        Settings[Settings[i]] = GetModConfigData(Settings[i], Config.MODNAME)
         Settings[i] = nil
     end
 end
@@ -966,7 +967,7 @@ function Sorter:StartChest()
 
     if target == nil then
         self:DebugPrint(nil, "There is no open structure container to sort.")
-        Say(MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS.SORT_OPEN_CONTAINER)
+        Say(Config.STRINGS.PROMPTS.SORT_OPEN_CONTAINER)
         return
     end
 
@@ -1012,28 +1013,28 @@ end
 KeybindService:AddKey("SORT_INVENTORY", function()
     local sorter = GetSorter()
     if not sorter then return end
-    Say(MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS.SORTING_INVENTORY)
+    Say(Config.STRINGS.PROMPTS.SORTING_INVENTORY)
     sorter:Start("inventory")
 end)
 
 KeybindService:AddKey("SORT_BACKPACK", function()
     local sorter = GetSorter()
     if not sorter then return end
-    Say(MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS.SORTING_BACKPACK)
+    Say(Config.STRINGS.PROMPTS.SORTING_BACKPACK)
     sorter:Start("backpack")
 end)
 
 KeybindService:AddKey("SORT_ALL", function()
     local sorter = GetSorter()
     if not sorter then return end
-    Say(MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS.SORTING_ALL)
+    Say(Config.STRINGS.PROMPTS.SORTING_ALL)
     sorter:Start("all")
 end)
 
 KeybindService:AddKey("SORT_CHEST", function()
     local sorter = GetSorter()
     if not sorter then return end
-    Say(MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS.SORTING_CHEST)
+    Say(Config.STRINGS.PROMPTS.SORTING_CHEST)
     sorter:StartChest()
 end)
 
@@ -1041,17 +1042,19 @@ KeybindService:AddKey("TOGGLE_SORTING_CONTAINER", function()
     ThePlayer.components.sorter:ChangeContainer()
     Say(
         string.format(
-            MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS.SORTING_CONTAINER,
+            Config.STRINGS.PROMPTS.SORTING_CONTAINER,
             Containers[ThePlayer.components.sorter:GetSetting("CONTAINER_SORT")]
         )
     )
 end)
 
 -- 暴露当前排序容器，供 confighud 的"切换排序容器"按钮显示当前档位
-MOD_EQUIPMENT_CONTROL.GetSortingContainer = function()
-    if not (ThePlayer and ThePlayer.components and ThePlayer.components.sorter) then return nil end
-    local idx = ThePlayer.components.sorter:GetSetting("CONTAINER_SORT")
-    return ({ [1] = "背包", [2] = "仅背包", [3] = "物品栏" })[idx] or Containers[idx]
-end
+require("util/configutil"):SetModuleAPI("sorter", {
+    GetSortingContainer = function()
+        if not (ThePlayer and ThePlayer.components and ThePlayer.components.sorter) then return nil end
+        local idx = ThePlayer.components.sorter:GetSetting("CONTAINER_SORT")
+        return ({ [1] = "背包", [2] = "仅背包", [3] = "物品栏" })[idx] or Containers[idx]
+    end,
+})
 
 return Sorter

@@ -162,7 +162,6 @@ local function IsMedalTagList(value)
     return true
 end
 
-local _craft_builder_pending = nil
 local medal_priority = {}
 local medal_groups = {}
 local prefab_to_grouptag = {}
@@ -369,17 +368,53 @@ local function GetEffectivePrefab(item)
     return prefab
 end
 
--- 上下文裁决：action（动作触发：工作/攻击/联动，单槽互斥）> event（环境，单槽后发覆盖）> medal_priority。
--- 工作/攻击天然互斥，所以 action 合用一个槽；环境事件可与动作并存，但占第二级。
-local _action_context = nil
-local _event_context = nil
+-- 上下文并存：动作/环境各按来源 key 独立登记，互不覆盖。
+-- 动作上下文（level 2）> 环境上下文（level 1）> 无上下文（level 0）。
+-- 当前动作永远最高（必要时接受掉血），环境上下文保护勋章不被无上下文勋章换下。
+-- 环境来源彼此并存（夏天沙暴中移动：过热 + 风暴 + walkto），各按自身条件撤下；
+-- 动作来源天然互斥：新动作到来清掉其它动作上下文，唯独不清理 walkto——
+-- walkto 上下文因此"因不被清理而常驻"，并非登记了常驻标记。关锅只撤 "cook"。
+-- 单勋章只有一个槽位：当前动作凭动作级权重在硬闸里顶掉速度，动作权重取消后
+-- 下一次 walkto 再把速度顶上来；不改 ActionUtil 的全局 last_action_id。
+local _action_sources = {}
+local _event_sources = {}
 
-local function SetActionContext(prefabs, check)
-    _action_context = prefabs and { prefabs = prefabs, check = check } or nil
+-- 羽绒/蓝晶勋章钳温边界（medal_hook.lua：nofreezing -> max(value,6)，nooverheat -> min(value,64)）。
+-- 体温持续撞在钳温边界上说明仍在冷/热源中，并非真正回温/降温，环境上下文不清除；
+-- 只有温度真正离开边界（>6 或 <64）才算解除，才清对应环境来源。
+local CLAMP_TEMP_MIN = 6
+local CLAMP_TEMP_MAX = 64
+
+local function SetActionSource(key, prefabs, check)
+    if key == nil then return end
+    -- 新动作到来清掉其它动作上下文，唯独不清理 walkto（常驻保护融合箱内速度）
+    if key ~= "walkto" then
+        for k in pairs(_action_sources) do
+            if k ~= "walkto" then _action_sources[k] = nil end
+        end
+    end
+    if prefabs ~= nil and #prefabs > 0 then
+        _action_sources[key] = { prefabs = prefabs, check = check }
+    else
+        _action_sources[key] = nil
+    end
 end
 
-local function SetEventContext(prefabs, check)
-    _event_context = prefabs and { prefabs = prefabs, check = check } or nil
+local function ClearActionSource(key)
+    if key ~= nil then _action_sources[key] = nil end
+end
+
+local function SetEventSource(key, prefabs, check)
+    if key == nil then return end
+    if prefabs ~= nil and #prefabs > 0 then
+        _event_sources[key] = { prefabs = prefabs, check = check }
+    else
+        _event_sources[key] = nil
+    end
+end
+
+local function ClearEventSource(key)
+    if key ~= nil then _event_sources[key] = nil end
 end
 
 local function GetContextSets()
@@ -390,29 +425,19 @@ local function GetContextSets()
         t[pf] = true
         return t
     end
-    -- 动作派生：工作/钓鱼等动画期间，本动作对应勋章
-    local prev_action = ActionUtil:GetLastActionId()
-    if prev_action and PlayerUtil:IsWorkingState() then
-        for _, grouptag in ipairs(ACTION_GROUPTAG_MAP[prev_action] or {}) do
-            local group = medal_groups[grouptag] or medal_groups[prefab_to_grouptag[grouptag]]
-            if group then
-                for _, pf in ipairs(group) do action = add(action, pf) end
-            else
-                action = add(action, grouptag)
-            end
+    for _, src in pairs(_action_sources) do
+        if not src.check or src.check() then
+            for _, pf in ipairs(src.prefabs) do action = add(action, pf) end
         end
-    end
-    -- 显式动作上下文：特殊联动、攻击链、动作触发的勋章
-    if _action_context and (not _action_context.check or _action_context.check()) then
-        for _, pf in ipairs(_action_context.prefabs) do action = add(action, pf) end
     end
     -- 海上踏水：踏水勋章为高优先级；融合箱内其他勋章仍走正常换入路径
     if PlayerUtil:IsOnOcean(false) then
         action = add(action, "treadwater_certificate")
     end
-    -- 环境事件：新事件覆盖旧事件
-    if _event_context and (not _event_context.check or _event_context.check()) then
-        for _, pf in ipairs(_event_context.prefabs) do event = add(event, pf) end
+    for _, src in pairs(_event_sources) do
+        if not src.check or src.check() then
+            for _, pf in ipairs(src.prefabs) do event = add(event, pf) end
+        end
     end
     return action, event
 end
@@ -450,6 +475,21 @@ local function GetGroup(grouptag)
     end
 
     return medal_groups[grouptag] or (prefab_to_grouptag[grouptag] and { grouptag } or {})
+end
+
+-- 烹饪锅上下文：主厨组 + 丰收快收都纳入保护（开锅到关锅期间二者可自由切换），
+-- 关锅时只撤 cook，不动 walkto / 环境等其它来源。
+-- GetGroup 返回全局分组表引用，须复制后再追加，避免污染 medal_groups。
+local function SetCookContext()
+    local group = GetGroup("chefMedal")
+    local medals = {}
+    for _, pf in ipairs(group) do medals[#medals + 1] = pf end
+    medals[#medals + 1] = "harvest_certificate"
+    SetActionSource("cook", medals)
+end
+
+local function ClearCookContext()
+    ClearActionSource("cook")
 end
 
 local function GetMedalsByPlayerTag(tag)
@@ -874,13 +914,15 @@ local function AutoEquipItem(prefabs, slot, no_fusion, direct_equip)
             end
         end
         if equipped then
-            -- action 硬闸只管单枚佩戴：工作勋章本身不能被换下。
-            -- 融合箱不在这里整箱拦截，否则浴火/蓝晶连"换掉箱内其他低档勋章"都做不到；
-            -- 箱内保护由 PickRemovableContent 的上下文等级逐槽裁决。
-            local action_set = GetContextSets()
+            -- 单枚佩戴硬闸：当前动作 > 环境因素 > 无上下文勋章（候选等级低于已装备则拒绝换下）。
+            -- 当前动作永远最高，必要时接受掉血（如顶着过热钓鱼仍切钓鱼勋章）；
+            -- 环境上下文勋章只挡无上下文勋章，不挡动作勋章。
+            -- 融合箱不在这里整箱拦截，箱内由 PickRemovableContent 的上下文等级逐槽裁决。
+            local action_set, event_set = GetContextSets()
             local cand_eff = GetEffectivePrefab(item)
-            if action_set and not action_set[cand_eff]
-                and action_set[GetEffectivePrefab(equipped)] then
+            local eq_eff = GetEffectivePrefab(equipped)
+            if GetContextLevel(cand_eff, action_set, event_set)
+                < GetContextLevel(eq_eff, action_set, event_set) then
                 return true
             end
             -- 海上守护：踏水勋章优先级最高。单踏水不可被任何勋章换下（落水）；
@@ -1033,62 +1075,10 @@ local automedal_api = {
     GetMedalsByPlayerTag = GetMedalsByPlayerTag,
     GetMedalPrefabsForAction = GetMedalPrefabsForAction,
     IsOriginSatisfied = IsOriginSatisfied,
+    -- 烹饪上下文：点击锅具时登记，关闭锅具时由 autocook 撤下（只撤 cook 来源）
+    SetCookContext = SetCookContext,
+    ClearCookContext = ClearCookContext,
 }
-
--- 制作菜单采用两次点击：第一次只切换/准备 builder_tag 勋章，第二次才制作。
--- 返回 true 表示本次点击已被消费，制作菜单保持打开。
-
-local function PrepareBuilderTagRecipe(owner, recipe)
-    if not owner or not recipe or not recipe.builder_tag then
-        return false
-    end
-
-    local tag = recipe.builder_tag
-    -- 本人自带 tag：配方本来就能做，不需要前置勋章；制作时直接切巧手加速/考验练级
-    if PlayerUtil:HasInherentTag(tag) then
-        return false
-    end
-    local pending = _craft_builder_pending
-    if pending and pending.owner == owner and pending.recipe_name == recipe.name then
-        if owner:HasTag(tag) then
-            return false
-        end
-    else
-        _craft_builder_pending = {
-            owner = owner,
-            recipe_name = recipe.name,
-            builder_tag = tag,
-        }
-    end
-
-    local equipped = false
-    local prefabs = GetMedalsByPlayerTag(tag)
-    if prefabs then
-        equipped = AutoEquipMedal(prefabs)
-    end
-    return equipped or false
-end
-
-local crafting_details_hook_installed = false
-local function InstallCraftingDetailsHook()
-    if crafting_details_hook_installed then
-        return
-    end
-
-    AddClassPostConstruct("widgets/redux/craftingmenu_details", function(details)
-        local original = details.PopulateRecipeDetailPanel
-        details.PopulateRecipeDetailPanel = function(self, data, skin_name)
-            local recipe = data and data.recipe
-            if recipe and TheFrontEnd and TheFrontEnd.crafting_navigation_mode then
-                PrepareBuilderTagRecipe(self.owner, recipe)
-            end
-            return original(self, data, skin_name)
-        end
-    end)
-    crafting_details_hook_installed = true
-end
-
-InstallCraftingDetailsHook()
 
 -- 逮捕勋章目标 prefab 查询表（静态，避免 table.contains + 内联表每次创建新表）
 local ARREST_TARGET_PREFABS = { krampus = true, medal_naughty_krampus = true }
@@ -1316,8 +1306,8 @@ end
 -- 根据攻击目标自动切换勋章（共享逻辑：HandleAction + GetAttackTarget 共用）
 local function HandleAttackTarget(target, medal_slot)
     if not target or not target:IsValid() then return end
-    -- 攻击上下文：工作/攻击互斥，攻击期间整组攻击勋章为 action 最高级
-    SetActionContext(GetAttackPrefabList(), function()
+    -- 攻击来源：独立登记，与其它来源并存；攻击结束即自动失效
+    SetActionSource("attack", GetAttackPrefabList(), function()
         return PlayerUtil:IsAttackingState() or ActionUtil:GetLastActionId() == "ATTACK"
     end)
     if ARREST_TARGET_PREFABS[target.prefab] then
@@ -1387,7 +1377,7 @@ local function HandlePickAction(buffaction)
             AutoEquipMedal("harvest_certificate")
         end
         -- 联动也算工作：PICK 的 doing/busy 期间保护这几枚，动作结束自动失效
-        SetActionContext(action_medals, function()
+        SetActionSource("thorny", action_medals, function()
             return PlayerUtil:IsShortActionState()
         end)
         return
@@ -1420,17 +1410,19 @@ local function HandleHarvestAction(buffaction)
     -- 食人花手杖：手部装备，独立于勋章槽位
     AutoEquipLureplantRod()
 
-    -- [沃利]烹饪建筑收获：已有终档主厨则无需练级，切丰收快收；
-    -- 否则切主厨勋章组——源模组 Harvest 钩子按 grouptag="chefMedal"
+    -- [沃利]烹饪建筑收获：一次性采集动作（不用打开锅），已有终档主厨则无需练级，
+    -- 切丰收快收；否则切主厨勋章组——源模组 Harvest 钩子按 grouptag="chefMedal"
     -- 查当前佩戴的勋章（含融合箱内）再触发 HarvestFoodFn 记录料理/消耗耐久。
     if target:HasTags({"structure", "_container", "stewer"}) then
-        SetActionContext(nil, nil)  -- 新动作到来即结束上一次 COOK 留下的主厨上下文，否则硬闸会挡住切丰收
         local final_chef = GetGroup("chefMedal.final")[1]
-        if final_chef and (IsMedalActive({ final_chef }) or FindMedal({ final_chef })) then
-            AutoEquipMedal("harvest_certificate")
-        else
-            AutoEquipMedal(GetGroup("chefMedal"))
-        end
+        local medals = final_chef and (IsMedalActive({ final_chef }) or FindMedal({ final_chef }))
+            and { "harvest_certificate" } or GetGroup("chefMedal")
+        -- 一次性采集：登记带状态 check 的动作上下文（动作期间权重顶掉速度，结束即取消），
+        -- 新来源登记会清掉上一次 COOK 的 cook 来源（保留 walkto），不会挡住切丰收。
+        SetActionSource("work", medals, function()
+            return PlayerUtil:IsWorkingState() or PlayerUtil:IsShortActionState()
+        end)
+        AutoEquipMedal(medals)
         return
     end
 
@@ -1468,14 +1460,6 @@ local function _HandleCraftRecipe(recipe)
     end
     _craft_handled_name, _craft_handled_time = recipe_name, now
 
-    -- 配方页点击时 PrepareBuilderTagRecipe 已按 builder_tag 切好前置勋章。
-    -- 制作时不再按玩家标签重判一次：勋章换入融合箱后标签要等服端回传才生效，
-    -- 这个窗口里重判会认为"前置未满足"而再切一遍（第二次切换的来源）。
-    -- 只要点过配方页，就以前置勋章为保护集，直接补巧手。
-    local prepared = _craft_builder_pending ~= nil
-        and _craft_builder_pending.recipe_name == recipe_name
-    _craft_builder_pending = nil
-
     local builder_tag = recipe and recipe.builder_tag
     local prefabs = builder_tag and GetMedalsByPlayerTag(builder_tag) or nil
     local equipped = GetEquippedMedal()
@@ -1483,10 +1467,8 @@ local function _HandleCraftRecipe(recipe)
     local inherent_tag = builder_tag and ThePlayer and PlayerUtil:HasInherentTag(builder_tag) or false
 
     if builder_tag and prefabs and not inherent_tag then
-        -- 未经配方页（模组直接发 RPC 等）时仍按标签兜底补装；
         -- 单勋章直接换 / 融合箱内插章。
-        if not prepared
-            and not (equipped ~= nil and PlayerUtil:HasBuilderTagFromMedal(builder_tag, equipped)) then
+        if not (equipped ~= nil and PlayerUtil:HasBuilderTagFromMedal(builder_tag, equipped)) then
             AutoEquipMedal(prefabs)
             equipped = GetEquippedMedal()
         end
@@ -1534,11 +1516,10 @@ local function MasterChefCookwareRule(use_invobject, check_deploy_tag)
             medals = GetMedalsByPlayerTag("masterchef")
         end
         if medals == nil then return end
-        if AutoEquipMedal(medals) then
-            -- 规则表动作不走 grouptag 分支的 SetActionContext，需在此登记，
-            -- 否则打开锅后过热/过冷事件会把刚戴上的主厨勋章换掉。
-            SetActionContext(medals)
-        end
+        -- 打开便携厨具同属烹饪上下文：先登记 cook 来源（持续到关锅）再装备，
+        -- 避免旧工作动作来源的硬闸挡住切主厨；期间主厨/丰收受动作级保护。
+        SetCookContext()
+        AutoEquipMedal(medals)
     end
 end
 
@@ -1714,43 +1695,63 @@ local function HandleAction(buffaction)
     --    故规则表里有声明的动作直接跳过 grouptag 分支，只走它自己的能力规则。
     local grouptags = (MEDAL_ACTION_RULES[action_id] == nil) and ACTION_GROUPTAG_MAP[action_id] or nil
     if grouptags then
-        -- 新动作到来即结束上一个 action 上下文（WALKTO 不进此分支，不会打断工作）
-        SetActionContext(nil, nil)
-        local action_medals = {}
-        local function register_action(medals)
+        local work_medals = {}
+        local to_equip = {}
+        local function register_work(medals)
             if not medals then return end
             for _, pf in ipairs(medals) do
-                action_medals[#action_medals + 1] = pf
+                work_medals[#work_medals + 1] = pf
             end
         end
-        local function collect(medals)
+        local function queue(medals)
             if not medals then return end
-            AutoEquipMedal(medals)
+            for _, pf in ipairs(medals) do
+                to_equip[#to_equip + 1] = pf
+            end
         end
         for _, grouptag in ipairs(grouptags) do
-            if grouptag == "plantMedal" then
-                if not buffaction.invobject and action_id ~= "GRAFTING_TREE" then
-                else
-                    register_action(GetGroup(grouptag))
-                    collect(GetGroup(grouptag))
+            if grouptag == "chefMedal" then
+                -- 烹饪动作：登记 cook 来源，持续到关闭锅具才撤（与 work/walkto/环境并存）
+                SetCookContext()
+                queue(GetGroup(grouptag))
+            elseif grouptag == "plantMedal" then
+                if buffaction.invobject or action_id == "GRAFTING_TREE" then
+                    register_work(GetGroup(grouptag))
+                    queue(GetGroup(grouptag))
                 end
             elseif grouptag == "speedMedal" then
-                -- 移动(WALKTO)只切速度勋章，不注册主动作上下文。
-                -- 移动输入可能先于状态切换到达，先清除旧动作保护，确保速度勋章能装备。
+                -- WALKTO 分裂形态：
+                --   融合箱：登记 walkto 动作上下文保护箱内速度（多槽位不冲突），
+                --     其"常驻"来自 SetActionSource 清理时唯独不清理 walkto；
+                --   单勋章：不登记 walkto 上下文，无条件把速度作为候选交给硬闸裁决——
+                --     当前动作凭动作级权重顶掉速度（单槽被迫让位），动作权重取消后
+                --     下一次 walkto 再把速度顶上来。
+                local speed_medals = GetGroup(grouptag)
+                local equipped = GetEquippedMedal()
+                local is_fusion = equipped and ItemUtil:HasTag(equipped, "multivariate_certificate")
                 if not PlayerUtil:IsControlPressed(CONTROL_ATTACK) then
-                    SetActionContext(nil, nil)
-                    collect(GetGroup(grouptag))
+                    if is_fusion then
+                        SetActionSource("walkto", speed_medals)
+                    else
+                        ClearActionSource("walkto")
+                    end
+                    queue(speed_medals)
                 end
             else
-                register_action(GetGroup(grouptag))
-                collect(GetGroup(grouptag))
+                register_work(GetGroup(grouptag))
+                queue(GetGroup(grouptag))
             end
         end
-        -- action 上下文 = 最近一次动作触发的勋章组，直到下一次动作来接管。
-        -- 不按 SG/buffered 存活时间判定：实测岩浆池钓鱼点火/过热时两者都已结束，
-        -- 但玩家仍在钓鱼流程中，环境勋章不该换下工作勋章。
-        if #action_medals > 0 then
-            SetActionContext(action_medals)
+        -- 先登记来源再装备，确保硬闸按新上下文放行当前动作勋章。
+        -- work 覆盖式单槽（动作天然互斥，当前动作优先级最高），动作结束即自动失效，
+        -- 与常驻的 cook（关锅撤）/ walkto / 环境来源并存。
+        if #work_medals > 0 then
+            SetActionSource("work", work_medals, function()
+                return PlayerUtil:IsWorkingState() or PlayerUtil:IsShortActionState()
+            end)
+        end
+        if #to_equip > 0 then
+            AutoEquipMedal(to_equip)
         end
     end
 
@@ -1868,12 +1869,6 @@ local _hazard_active = false
 local function IsGoggleEquipped()
     return InventoryUtil:HasEquipped(function(item) return ItemUtil:IsGoggle(item) end)
 end
--- 蓝晶帽已提供降温/烧伤免疫：过热与烧伤事件优先用它，不切蓝晶/浴火勋章
-local function IsBlueCrystalHatEquipped()
-    return InventoryUtil:HasEquipped(function(item)
-        return item ~= nil and item.prefab == "hat_blue_crystal"
-    end)
-end
 
 local function EnterHazard()
     -- 夏季过热+风暴优先交给自动衣服切护目镜，不用复眼勋章
@@ -1883,16 +1878,15 @@ local function EnterHazard()
         InventoryUtil:SaveEquipContext(EQUIPSLOTS.MEDAL)
         _hazard_active = true
     end
-    SetEventContext({"ommateum_certificate"}, function() return PlayerUtil:IsInStorm() or PlayerUtil:IsInMiasma() end)
+    SetEventSource("hazard", {"ommateum_certificate"}, function()
+        return PlayerUtil:IsInStorm() or PlayerUtil:IsInMiasma()
+    end)
     AutoEquipMedal({"ommateum_certificate"})
 end
 local function LeaveHazard(_, player)
     if _hazard_active and not PlayerUtil:IsInStorm(player) and not PlayerUtil:IsInMiasma(player) then
-        -- 若温度/烧伤事件上下文仍在，不误清（风暴可能先于过热结束）
-        if not PlayerUtil:IsOverheating() and not PlayerUtil:IsTakingFireDamage()
-            and not PlayerUtil:IsFreezing() then
-            SetEventContext(nil, nil)
-        end
+        -- 环境来源各按独立 key + check 并存，撤掉本来源不会误清过热/烧伤/冻结
+        ClearEventSource("hazard")
         InventoryUtil:RestoreEquipContext(EQUIPSLOTS.MEDAL)
         _hazard_active = false
     end
@@ -1931,8 +1925,8 @@ local function Init(PlayerController, inst)
     PlayerUtil:Init(inst)
 
     _hazard_active = false
-    SetEventContext(nil, nil)
-    SetActionContext(nil, nil)
+    _action_sources = {}
+    _event_sources = {}
 
     -- 单世界判定：主机无洞穴时 ismastersim 为 true（参考 autocontainer.lua）
     IsMasterSim = WorldUtil:IsMasterSim()
@@ -2137,14 +2131,20 @@ local function Init(PlayerController, inst)
         end
         return lmb, rmb
     end)
-    -- 7. 温度触发：事件对应勋章在状态持续期间受上下文保护，其他勋章不得顶掉
+    -- 7. 温度/环境触发：各事件按独立 key 登记环境来源，同时生效，互不覆盖。
+    --    环境来源按"是否仍撞钳温边界"存续，而非 IsOverheating/IsFreezing（会被勋章自身钳温清掉）。
     PlayerUtil:On("startfreezing", function(data, player)
-        SetEventContext({"down_filled_coat_certificate"}, function() return PlayerUtil:IsFreezing() end)
+        if ConfigUtil:IsDownFilledCoatEquipped() then return end  -- 羽绒服已提供同等回温
+        SetEventSource("freezing", {"down_filled_coat_certificate"}, function()
+            return PlayerUtil:GetTemperature() <= CLAMP_TEMP_MIN
+        end)
         AutoEquipMedal({"down_filled_coat_certificate"})
     end)
     PlayerUtil:On("startoverheating", function(data, player)
-        if IsBlueCrystalHatEquipped() then return end  -- 蓝晶帽已提供同等降温
-        SetEventContext({"blue_crystal_certificate"}, function() return PlayerUtil:IsOverheating() end)
+        if ConfigUtil:IsBlueCrystalHatEquipped() then return end  -- 蓝晶帽已提供同等降温
+        SetEventSource("overheating", {"blue_crystal_certificate"}, function()
+            return PlayerUtil:GetTemperature() >= CLAMP_TEMP_MAX
+        end)
         AutoEquipMedal({"blue_crystal_certificate"})
     end)
     -- 8. 风暴/瘴气触发：进入时装备复眼勋章，离开时回退原勋章
@@ -2152,10 +2152,10 @@ local function Init(PlayerController, inst)
     PlayerUtil:On("startmiasma", EnterHazard)
     PlayerUtil:On("stopstorm", LeaveHazard)
     PlayerUtil:On("stopmiasma", LeaveHazard)
-    -- 9. 烧伤触发：浴火在烧伤持续期间受上下文保护；后发的过热事件会用蓝晶覆盖该上下文
+    -- 9. 烧伤触发：浴火在烧伤持续期间受上下文保护（独立来源，与过热/风暴并存）
     PlayerUtil:On("startfiredamage", function(data, player)
-        if IsBlueCrystalHatEquipped() then return end  -- 蓝晶帽已免疫烧伤
-        SetEventContext({"bathingfire_certificate"}, function() return PlayerUtil:IsTakingFireDamage() end)
+        if ConfigUtil:IsBlueCrystalHatEquipped() then return end  -- 蓝晶帽已免疫烧伤
+        SetEventSource("firedamage", {"bathingfire_certificate"}, function() return PlayerUtil:IsTakingFireDamage() end)
         AutoEquipMedal({"bathingfire_certificate"})
     end)
 end

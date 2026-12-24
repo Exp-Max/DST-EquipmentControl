@@ -369,7 +369,7 @@ end
 
 local function ToggleAutoFixJar(player)
     auto_fix_jar = not auto_fix_jar
-    local prompts = MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS
+    local prompts = ConfigUtil.STRINGS.PROMPTS
     local msg = auto_fix_jar and prompts.AUTO_SOUL_FIX_JAR_ON or prompts.AUTO_SOUL_FIX_JAR_OFF
     Say(msg)
     if auto_fix_jar then
@@ -837,7 +837,7 @@ local function Init()
     player._ec_autosoul_init = true
     InitSoulstealerFeatures(player)
 end
-table.insert(MOD_EQUIPMENT_CONTROL.AutoInits, Init)
+ConfigUtil:AddAutoInit(Init)
 
 -- 过载前转移灵魂（坏孩子倾向的 10 秒缓冲窗口）
 -- 客户端常拿不到服务端 SetParent 的 parent（官方 wortox.lua:1096 也做了 nil 兜底），

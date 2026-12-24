@@ -9,7 +9,8 @@ local Widget = require "widgets/widget"
 local Wheel = require "widgets/wheel"
 local Image = require "widgets/image"
 local ImageButton = require "widgets/imagebutton"
-local KeybindService = MOD_EQUIPMENT_CONTROL.KEYBINDSERVICE
+local ConfigUtil = require "util/configutil"
+local KeybindService = ConfigUtil.KEYBINDSERVICE
 local WorldUtil = require "util/worldutil"
 local FileSystem = require "util/filesystem"
 

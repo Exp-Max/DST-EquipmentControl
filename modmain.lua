@@ -6,11 +6,11 @@ if GLOBAL.ManifestManager then
     GLOBAL.ManifestManager:AddFileToModManifest(modname, "scripts/Auto/autodrone.lua")
 end
 
-local MOD_EQUIPMENT_CONTROL                = {}
-    MOD_EQUIPMENT_CONTROL.MODNAME        = modname
-    MOD_EQUIPMENT_CONTROL.SPECIALFOOD    = require("util/specialfood")
-    MOD_EQUIPMENT_CONTROL.KEYBINDSERVICE = require("util/keybindservice")(modname)
-    MOD_EQUIPMENT_CONTROL.AUTO_FROM_OPEN_CONTAINERS = GetModConfigData("AUTO_FROM_OPEN_CONTAINERS", modname)
+local Config = require("util/config")
+Config.MODNAME = modname
+Config.SPECIALFOOD = require("util/specialfood")
+Config.KEYBINDSERVICE = require("util/keybindservice")(modname)
+Config.AUTO_FROM_OPEN_CONTAINERS = GetModConfigData("AUTO_FROM_OPEN_CONTAINERS", modname)
 
     -- 按游戏语言加载对应语言文件。
     -- 注意：modmain 环境里并不保证存在全局 Language（CHANGELOG 已记：strict 下 'Language' is not declared），
@@ -28,16 +28,15 @@ local MOD_EQUIPMENT_CONTROL                = {}
     if STRINGS.EQUIPMENT_CONTROL == nil then
         modimport("scripts/languages/english.lua")
     end
-    MOD_EQUIPMENT_CONTROL.STRINGS        = STRINGS.EQUIPMENT_CONTROL
-    MOD_EQUIPMENT_CONTROL.PICKUP_FILTER  = {}
-    GLOBAL.MOD_EQUIPMENT_CONTROL         = MOD_EQUIPMENT_CONTROL
-    MOD_EQUIPMENT_CONTROL.MODROOT       = "../mods/" .. modname .. "/"
+    Config.STRINGS = STRINGS.EQUIPMENT_CONTROL
+    Config.PICKUP_FILTER = {}
+    Config.MODROOT = "../mods/" .. modname .. "/"
 
 -- 动态配置层：必须在下面任何 Auto/* 之前加载（它们顶层就会读 CONFIG）。
--- 挂载 MOD_EQUIPMENT_CONTROL.CONFIG；AUTO_EQUIP 改为转发到 CONFIG 的代理表
--- （「每个分类独立的自动装备开关」，物品栏按钮条中键切换），默认值见 util/config.lua。
+-- CONFIG 与 AUTO_EQUIP 代理表由 util/config 持有，ConfigUtil 以 __index 继承统一暴露，
+-- 并集中注册/调配各 Auto 模块 API；默认值见 util/config.lua。
 -- 保存由 Config:Set 统一负责（变更时即时落盘一次），下方 playerdeactivated 仅作兜底。
-local Config = require("util/config")
+local ConfigUtil = require("util/configutil")
 local CacheService = require("util/cacheservice")
 GLOBAL.PlayerUtil = require("util/playerutil")
 
@@ -127,8 +126,7 @@ end
 -- 镜头事件：逻辑封装在 util/camerautil（与 worldutil 同类型，纯工具），此处只装 hook
 do
     local CameraUtil = require("util/camerautil")
-    local quick_zoom = MOD_EQUIPMENT_CONTROL ~= nil
-        and GetModConfigData("QUICK_ACTION_ZOOM", MOD_EQUIPMENT_CONTROL.MODNAME)
+    local quick_zoom = GetModConfigData("QUICK_ACTION_ZOOM", Config.MODNAME)
     AddClassPostConstruct("components/playercontroller", function(self)
         self.DoCameraControl = CameraUtil.WrapDoCameraControl(self.DoCameraControl, quick_zoom)
         if TheCamera ~= nil and TheCamera._ec_zoom_wrapped ~= true then
@@ -157,10 +155,9 @@ modimport("scripts/Auto/mousethrough")
 modimport("scripts/Auto/autofilter")
 modimport("scripts/Auto/autodrone")
 modimport("scripts/Auto/autocook")
-MOD_EQUIPMENT_CONTROL.AutoInits = {}
-table.insert(MOD_EQUIPMENT_CONTROL.AutoInits, require("Auto/eatconfirmation"))
-table.insert(MOD_EQUIPMENT_CONTROL.AutoInits, require("Auto/telepoof"))
-table.insert(MOD_EQUIPMENT_CONTROL.AutoInits, require("Auto/quickactions"))
+ConfigUtil:AddAutoInit(require("Auto/eatconfirmation"))
+ConfigUtil:AddAutoInit(require("Auto/telepoof"))
+ConfigUtil:AddAutoInit(require("Auto/quickactions"))
 
 local AlwaysLoad = {
     "Auto/autoweapon",
@@ -177,6 +174,7 @@ modimport("scripts/Auto/autoaltar")
 modimport("scripts/Auto/wagstaffgiver")
 modimport("scripts/Auto/autotool")
 modimport("scripts/Auto/automedal")
+modimport("scripts/Auto/autocraft")
 modimport("scripts/Auto/autoamulet")
 modimport("scripts/Auto/filterremover")
 modimport("scripts/Auto/rangeindicator")
@@ -204,7 +202,7 @@ local function OnPlayerActivated(_, player)
     player:AddComponent("damagetracker")
 
     -- Auto 延迟初始化
-    for _, init in ipairs(MOD_EQUIPMENT_CONTROL.AutoInits) do
+    for _, init in ipairs(ConfigUtil:GetAutoInits()) do
         init()
     end
 
@@ -213,7 +211,7 @@ local function OnPlayerActivated(_, player)
         require(mod)()
     end
 
-    MOD_EQUIPMENT_CONTROL.AutoContainerInit()
+    ConfigUtil:AutoContainerInit()
 
 end
 

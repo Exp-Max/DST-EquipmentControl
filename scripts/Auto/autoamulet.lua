@@ -82,9 +82,9 @@ end
 local _DoRecipeClick = GLOBAL.DoRecipeClick
 GLOBAL.DoRecipeClick = function(owner, recipe, skin, ...)
     if ThePlayer and TheInput
-       and MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.AMULET
-       and IsGreenEquippedOnOwner(owner)
-       and not TheInput:IsControlPressed(CONTROL_FORCE_STACK) then
+        and ConfigUtil.AUTO_EQUIP.AMULET
+        and IsGreenEquippedOnOwner(owner)
+        and not TheInput:IsControlPressed(CONTROL_FORCE_STACK) then
         local name = GetRecipeDisplayName(recipe)
         Say("按住CTRL制作" .. name)
         return true
@@ -96,7 +96,7 @@ end
 -- BLUE: Overheating -> equip chilly amulet
 -- ==========================================
 local function ProcessBlue()
-    if not MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.AMULET then
+    if not ConfigUtil.AUTO_EQUIP.AMULET then
         return
     end
     if not PlayerUtil:IsOverheating() then
@@ -127,7 +127,7 @@ end
 -- YELLOW: Movement -> equip magiluminescence
 -- ==========================================
 local function ShouldEquipYellow()
-    if not MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.AMULET then
+    if not ConfigUtil.AUTO_EQUIP.AMULET then
         return false
     end
     if not IsAmuletSlotAvailable() then

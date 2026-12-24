@@ -17,15 +17,15 @@
 --     中键模块直接发的 LeftClick RPC 不会被要求点两次；关闭「沃拓克斯跳跃」后
 --     press 层已放行灵魂跳跃，rpc 层也不会再把第一次右键的 RPC 吞掉。
 --
--- 配置一律**实时**读 MOD_EQUIPMENT_CONTROL.CONFIG（confighud 运行时改写后立即生效），
+-- 配置一律**实时**读 ConfigUtil.CONFIG（confighud 运行时改写后立即生效），
 -- 只有双击间隔读 modinfo —— 那是开局设定，运行中不可改。
 --============================================================================
 
 local ConfigUtil = require "util/configutil"
-local KeybindService  = MOD_EQUIPMENT_CONTROL.KEYBINDSERVICE
+local KeybindService  = ConfigUtil.KEYBINDSERVICE
 local ActionUtil  = require "util/actionutil"
 
-local CONFIG = MOD_EQUIPMENT_CONTROL.CONFIG
+local CONFIG = ConfigUtil.CONFIG
 
 -- 剩余点击数（上限 2）：2 = 还需要点一下才跳（本次按下被吞）。0 = 本次放行。
 -- 只在真实按下（ctx.source == "press"）时变化，且每次递减都会安排一次回补。
@@ -38,7 +38,7 @@ local function IsHoverHidden() return CONFIG.TELEPOOF_HOVER == true end   -- 禁
 --- 双击间隔；返回 nil/false 表示"不需要双击"（配置里选了"禁用"档）
 --- 走 modinfo 而非 CONFIG：这是开局选项，运行中不会变，没有实时求值的意义
 local function DoubleClickInterval()
-    local v = GetModConfigData("TELEPOOF_DOUBLECLICK", MOD_EQUIPMENT_CONTROL.MODNAME)
+    local v = GetModConfigData("TELEPOOF_DOUBLECLICK", ConfigUtil.MODNAME)
     if v and type(v) ~= "number" then return .5 end
     return v
 end
@@ -201,15 +201,17 @@ end
 KeybindService:AddKey("TOGGLE_TELEPOOF", function()
     -- DoToggle 的语义：传入"当前状态"，返回/提示"翻转后的状态"
     local next_disabled = ConfigUtil:DoToggle(
-        MOD_EQUIPMENT_CONTROL.STRINGS.TOGGLE.TELEPOOF, not IsDisabled())
+        ConfigUtil.STRINGS.TOGGLE.TELEPOOF, not IsDisabled())
     -- 状态只有 CONFIG 一份：confighud「传送选项」读的也是它，两个入口天然同源
     CONFIG.TELEPOOF_DISABLED = next_disabled
     RefreshBlinkText()
 end)
 
--- 暴露传送禁用状态，供 confighud 的"切换传送"按钮显示 开/关
-MOD_EQUIPMENT_CONTROL.IsTelepoofDisabled = function() return IsDisabled() end
--- 供 confighud 在开关变化后刷新悬停文本（与键位入口共用同一个渲染函数）
-MOD_EQUIPMENT_CONTROL.RefreshTelepoofDisplay = RefreshBlinkText
+ConfigUtil:SetModuleAPI("telepoof", {
+    -- 暴露传送禁用状态，供 confighud 的"切换传送"按钮显示 开/关
+    IsTelepoofDisabled = function() return IsDisabled() end,
+    -- 供 confighud 在开关变化后刷新悬停文本（与键位入口共用同一个渲染函数）
+    RefreshTelepoofDisplay = RefreshBlinkText,
+})
 
 return Init

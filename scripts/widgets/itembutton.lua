@@ -2,6 +2,7 @@ local Widget = require("widgets/widget")
 local Image = require("widgets/image")
 local ItemButtonTile = require "widgets/itembuttontile"
 local InventoryUtil = require "util/inventoryutil"
+local Config = require "util/config"
 
 local HUD_ATLAS = "images/hud.xml"
 
@@ -96,9 +97,9 @@ function ItemButton:OnMouseButton(button, down)
             self:CycleItem()
         end
     elseif button == MOUSEBUTTON_MIDDLE and down then
-        local state = MOD_EQUIPMENT_CONTROL.AUTO_EQUIP[self.category]
+        local state = Config.AUTO_EQUIP[self.category]
         if state ~= nil then
-            MOD_EQUIPMENT_CONTROL.AUTO_EQUIP[self.category] = not state
+            Config.AUTO_EQUIP[self.category] = not state
             if self.owner then
                 self.owner:PushEvent("refreshinventory")
                 -- 通知各自动模块（如 autocloth）开关已变更，需立即重新评估

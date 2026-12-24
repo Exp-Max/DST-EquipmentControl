@@ -16,7 +16,8 @@
 --      会把刚打开的立刻关掉。原模组是**二选一分支**，不是"先 Open 再 old"。（上一版行为错误）
 --   3) 保留原模组的点击切换：洞穴中聚焦时钟按确认键，在"强制显示 / 正常"之间切换。
 
-local MODNAME = MOD_EQUIPMENT_CONTROL.MODNAME
+local ConfigUtil = require "util/configutil"
+local MODNAME = ConfigUtil.MODNAME
 local Say = require "util/say"
 
 if GetModConfigData("QUICK_ACTION_CAVECLOCK", MODNAME) then

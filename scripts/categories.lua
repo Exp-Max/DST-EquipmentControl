@@ -1,5 +1,6 @@
 local ItemUtil = require "util/itemutil"
-local SpecialFood = MOD_EQUIPMENT_CONTROL.SPECIALFOOD
+local Config = require "util/config"
+local SpecialFood = Config.SPECIALFOOD
 
 local Category = Class(function(self, image, autoequip, imagepath)
     self._rawFn = function()

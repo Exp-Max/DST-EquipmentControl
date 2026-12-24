@@ -62,7 +62,7 @@ local function CanEquipCane()
         return false
     end
 
-    return MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.CANE
+    return ConfigUtil.AUTO_EQUIP.CANE
         and not InventoryUtil:IsHeavyLifting()
         and ShouldEquipCane()
 end

@@ -1,19 +1,23 @@
 local Say = require("util/say")
+local Config = require("util/config")
 local InventoryUtil = require "util/inventoryutil"
 local ItemUtil = require "util/itemutil"
 local PlayerUtil = require "util/playerutil"
 local WorldUtil = require "util/worldutil"
 
 local ConfigUtil = {}
+-- 统一入口：CONFIG / AUTO_EQUIP / STRINGS / MODNAME / KEYBINDSERVICE 等运行元信息
+-- 全落在 Config 上，经 __index 继承暴露；消除 MOD_EQUIPMENT_CONTROL 全局表。
+setmetatable(ConfigUtil, { __index = Config })
 
 function ConfigUtil:DoToggle(str, bool)
     bool = not bool
     Say(
         string.format(
-            MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS.TOGGLE_FORMAT,
+            Config.STRINGS.PROMPTS.TOGGLE_FORMAT,
             str,
-            bool and MOD_EQUIPMENT_CONTROL.STRINGS.TOGGLE.ENABLED
-            or MOD_EQUIPMENT_CONTROL.STRINGS.TOGGLE.DISABLED
+            bool and Config.STRINGS.TOGGLE.ENABLED
+            or Config.STRINGS.TOGGLE.DISABLED
         )
     )
     return bool
@@ -76,7 +80,7 @@ end
 local function IsSuppressed(requester, slot)
     local rank = RANK[requester]
     if not rank then return false end
-    local ae = MOD_EQUIPMENT_CONTROL.AUTO_EQUIP
+    local ae = Config.AUTO_EQUIP
 
     -- 0) 战斗期间统一抑制自动光源的装备请求：武器占 HANDS，没有时间窗口。
     --    状态由 NoteAttack/NoteEnterDark 维护；宣告解除后放行一次，继续攻击又重新抑制。
@@ -125,17 +129,140 @@ local function IsSuppressed(requester, slot)
 end
 
 local AUTO_EQUIP_RULES = {}
-local automedal_api = nil
 local plant_grid_point = nil
+local AUTO_INITS = {}
 
--- 自动勋章模块间接口注册。
--- 自动勋章负责注册，其它自动模块通过 ConfigUtil 获取。
-function ConfigUtil:SetAutoMedalAPI(api)
-    automedal_api = api
+-- ==========================================
+-- 各 Auto 模块 API 统一调配中心
+-- ==========================================
+-- 各模块加载期用 SetModuleAPI(模块名, api) 注册对外接口，
+-- 其它模块 / UI 一律经 ConfigUtil 的具名转发方法惰性取用，
+-- 不依赖加载顺序，也不再往全局表挂函数。
+local MODULE_APIS = {}
+
+function ConfigUtil:SetModuleAPI(name, api)
+    MODULE_APIS[name] = api
 end
 
+function ConfigUtil:GetModuleAPI(name)
+    return MODULE_APIS[name]
+end
+
+function ConfigUtil:AddAutoInit(fn)
+    AUTO_INITS[#AUTO_INITS + 1] = fn
+end
+
+function ConfigUtil:GetAutoInits()
+    return AUTO_INITS
+end
+
+local function api_fn(name, key)
+    local api = MODULE_APIS[name]
+    return api and api[key] or nil
+end
+
+-- 自动勋章（原 SetAutoMedalAPI/GetAutoMedalAPI 收敛到注册表）
+function ConfigUtil:SetAutoMedalAPI(api)
+    self:SetModuleAPI("automedal", api)
+end
 function ConfigUtil:GetAutoMedalAPI()
-    return automedal_api
+    return self:GetModuleAPI("automedal")
+end
+
+-- 滤镜消除（filterremover）
+function ConfigUtil:IsFilterRemoved(key)
+    local fn = api_fn("filterremover", "IsFilterRemoved")
+    return fn and fn(key) or false
+end
+function ConfigUtil:SetFilterRemoved(key, removed, persist)
+    local fn = api_fn("filterremover", "SetFilterRemoved")
+    if fn then fn(key, removed, persist) end
+end
+function ConfigUtil:ReapplyColourCubes()
+    local fn = api_fn("filterremover", "ReapplyColourCubes")
+    if fn then fn() end
+end
+function ConfigUtil:GetFilterPreview(key)
+    local api = MODULE_APIS["filterremover"]
+    return api and api.FILTER_PREVIEW and api.FILTER_PREVIEW[key]
+end
+
+-- 拾取/攻击过滤（autofilter）
+function ConfigUtil:GetAutoFilterAPI()
+    local api = MODULE_APIS["autofilter"]
+    return api and api.AUTOFILTER
+end
+function ConfigUtil:GetMeatMode()
+    local fn = api_fn("autofilter", "GetMeatMode")
+    return fn and fn() or nil
+end
+
+-- 传送显示（telepoof）
+function ConfigUtil:RefreshTelepoofDisplay()
+    local fn = api_fn("telepoof", "RefreshTelepoofDisplay")
+    if fn then fn() end
+end
+function ConfigUtil:IsTelepoofDisabled()
+    local fn = api_fn("telepoof", "IsTelepoofDisabled")
+    return fn and fn() or false
+end
+
+-- 快速动作（quickactions）
+function ConfigUtil:StopDarkSoulAuto()
+    local fn = api_fn("quickactions", "StopDarkSoulAuto")
+    if fn then fn() end
+end
+function ConfigUtil:PrepareSlingshotEquip(weapon, reason)
+    local fn = api_fn("quickactions", "PrepareSlingshotEquip")
+    if fn then return fn(weapon, reason) end
+end
+
+-- 网格对齐（gridalign）
+function ConfigUtil:RefreshGridAlign()
+    local fn = api_fn("gridalign", "RefreshGridAlign")
+    if fn then fn() end
+end
+function ConfigUtil:GetGridAlignUtil()
+    local api = MODULE_APIS["gridalign"]
+    return api and api.GridAlignUtil
+end
+
+-- 箱子记忆（autocontainer）
+function ConfigUtil:SetChestMemoryEnabled(enabled)
+    local fn = api_fn("autocontainer", "SetChestMemoryEnabled")
+    if fn then fn(enabled) end
+end
+function ConfigUtil:CycleChestMemoryDisplay()
+    local fn = api_fn("autocontainer", "CycleChestMemoryDisplay")
+    if fn then fn() end
+end
+function ConfigUtil:InitChestMemory()
+    local fn = api_fn("autocontainer", "InitChestMemory")
+    if fn then fn() end
+end
+function ConfigUtil:GetChestMemoryAPI()
+    local api = MODULE_APIS["autocontainer"]
+    return api and api.CM
+end
+function ConfigUtil:AutoContainerInit()
+    local fn = api_fn("autocontainer", "Init")
+    if fn then fn() end
+end
+
+-- 衣物防护判定（autocloth）
+function ConfigUtil:IsBlueCrystalHatEquipped()
+    local fn = api_fn("autocloth", "IsBlueCrystalHatEquipped")
+    return fn and fn() or false
+end
+function ConfigUtil:IsDownFilledCoatEquipped()
+    local fn = api_fn("autocloth", "IsDownFilledCoatEquipped")
+    return fn and fn() or false
+end
+
+-- 排序容器（sorter）
+function ConfigUtil:GetSortingContainer()
+    local fn = api_fn("sorter", "GetSortingContainer")
+    return fn and fn() or nil
 end
 
 -- 快速动作与网格对齐模块之间的种植落点接口。
@@ -160,7 +287,7 @@ end
 -- force=true 跳过等级仲裁与自定义规则，对应 autocloth 的"关护甲/战斗结束强制覆盖回衣物"。
 function ConfigUtil:AutoEquip(requester, item, avoidDuplicate, force)
     if not item or not item:IsValid() then return false end
-    if MOD_EQUIPMENT_CONTROL.AUTO_EQUIP[requester] == false then return false end
+    if Config.AUTO_EQUIP[requester] == false then return false end
 
     -- slot 取物品实际装备槽（含自定义槽，经 replica 同步）：据此做槽位感知的等级仲裁（见 IsSuppressed）。
     local slot = ItemUtil:GetEquipSlot(item)
@@ -168,7 +295,7 @@ function ConfigUtil:AutoEquip(requester, item, avoidDuplicate, force)
     -- 衣物帽/护甲帽一律不得覆盖；否则 autolight 立刻补装头冠、帽子又把它换下，
     -- 启迪之冠这类非标准头部光源会与帽子反复互顶。autolight 自己的换灯不受此限。
     if slot == EQUIPSLOTS.HEAD and requester ~= "LIGHT"
-            and MOD_EQUIPMENT_CONTROL.AUTO_EQUIP.LIGHT == true
+            and Config.AUTO_EQUIP.LIGHT == true
             and PlayerUtil:NeedsLightProtection() then
         local ac = PlayerUtil:GetComponent("actioncontroller")
         local lights = ac and ac:GetItemsFromCategory("LIGHT")

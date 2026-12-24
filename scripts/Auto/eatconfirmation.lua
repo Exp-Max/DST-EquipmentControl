@@ -1,7 +1,8 @@
 local Say                = require("util/say")
 local InventoryUtil = require("util/inventoryutil")
-local KeybindService     = MOD_EQUIPMENT_CONTROL.KEYBINDSERVICE
-local SpecialFood        = MOD_EQUIPMENT_CONTROL.SPECIALFOOD
+local ConfigUtil = require("util/configutil")
+local KeybindService     = ConfigUtil.KEYBINDSERVICE
+local SpecialFood        = ConfigUtil.SPECIALFOOD
 
 local KeyToNames =
 {
@@ -51,8 +52,8 @@ local function Init()
         return
     end
 
-    local EatOverrideKey = KeybindService:GetKeyFromConfig("CONFIRM_TO_EAT", MOD_EQUIPMENT_CONTROL.MODNAME)
-    local EatOverrideKeyDisplay = GetModConfigData("CONFIRM_TO_EAT", MOD_EQUIPMENT_CONTROL.MODNAME)
+    local EatOverrideKey = KeybindService:GetKeyFromConfig("CONFIRM_TO_EAT", ConfigUtil.MODNAME)
+    local EatOverrideKeyDisplay = GetModConfigData("CONFIRM_TO_EAT", ConfigUtil.MODNAME)
 
     if EatOverrideKeyDisplay:sub(1, 4) == "KEY_" then
         EatOverrideKeyDisplay = EatOverrideKeyDisplay:sub(5)
@@ -65,7 +66,7 @@ local function Init()
         if item and SpecialFood[item.prefab] and not TheInput:IsKeyDown(EatOverrideKey) then
             Say(
                 string.format(
-                    MOD_EQUIPMENT_CONTROL.STRINGS.PROMPTS.HOLD_TO_EAT,
+                    ConfigUtil.STRINGS.PROMPTS.HOLD_TO_EAT,
                     EatOverrideKeyDisplay,
                     item.name
                 )
