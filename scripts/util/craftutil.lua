@@ -2,6 +2,44 @@ local InventoryUtil = require "util/inventoryutil"
 
 local CraftUtil = {}
 
+-- 官方 Has / HasIngredients 不含装备栏；手持物可作材料但须先卸下
+-- （借鉴 Better crafting 3338199971 / Lazy Crafting）
+function CraftUtil.CountEquipped(prefab)
+    local inv = ThePlayer ~= nil and ThePlayer.replica and ThePlayer.replica.inventory
+    if inv == nil then return 0 end
+    local item = inv:GetEquippedItem(EQUIPSLOTS.HANDS)
+    if item ~= nil and item.prefab == prefab and not item:HasTag("nocrafting") then
+        local s = item.replica and item.replica.stackable
+        return s and s:StackSize() or 1
+    end
+    return 0
+end
+
+-- 在制作线程中调用：若配方缺的原料正握在手上，先卸下
+function CraftUtil:UnequipFor(owner, recipe, tech)
+    local inv = owner.replica and owner.replica.inventory
+    local builder = owner.replica and owner.replica.builder
+    if inv == nil or builder == nil or recipe == nil or recipe.ingredients == nil then return end
+    for _, ing in ipairs(recipe.ingredients) do
+        local need = self:NeedAmount(builder, ing)
+        local _, have = inv:Has(ing.type, need, true)
+        if (have or 0) < need then
+            local item = inv:GetEquippedItem(EQUIPSLOTS.HANDS)
+            if item ~= nil and item.prefab == ing.type and not item:HasTag("nocrafting") then
+                inv:ControllerUseItemOnSelfFromInvTile(item)
+                local tries = 0
+                while tries < 20 do
+                    local cur = inv:GetEquippedItem(EQUIPSLOTS.HANDS)
+                    if cur == nil or cur ~= item then break end
+                    Sleep(FRAMES)
+                    tries = tries + 1
+                end
+                return
+            end
+        end
+    end
+end
+
 -- 配方递归规划（借鉴 Lazy Crafting / planner.lua）：
 -- 从目标配方出发，沿"原料缺口 → 可制作该原料的子配方"递归展开，
 -- 得出 deepest-first 的中间制作序列与最终仍缺的原料，供自动前置精炼使用。
@@ -62,14 +100,75 @@ local function CanAccessRecipe(builder, prefab, rec, tech)
     return builder:KnowsRecipe(rec) or (CanPrototypeRecipe(rec.level, tech) and builder:CanLearn(prefab))
 end
 
+-- 同产物替代配方索引（借鉴 Better crafting 3338199971 / recipesByProduct）：
+-- 原料总数少的优先；自指配方排最后，避免循环
+local alternatives_cache = nil
+local alternatives_recipe_count = -1
+local alternatives_last_check = -1
+local ALTERNATIVES_CHECK_TTL = 5
+local function GetAlternatives()
+    local now = GetTime()
+    if alternatives_cache ~= nil and now - alternatives_last_check < ALTERNATIVES_CHECK_TTL then
+        return alternatives_cache
+    end
+    alternatives_last_check = now
+    local count = 0
+    for _ in pairs(AllRecipes) do count = count + 1 end
+    if alternatives_cache ~= nil and alternatives_recipe_count == count then
+        return alternatives_cache
+    end
+    alternatives_cache = {}
+    for _, recipe in pairs(AllRecipes) do
+        local product = recipe.product or recipe.name
+        local list = alternatives_cache[product]
+        if list == nil then list = {}; alternatives_cache[product] = list end
+        local priority = 0
+        for _, ing in ipairs(recipe.ingredients or {}) do
+            if ing.type == product then priority = math.huge end
+            priority = priority + ing.amount
+        end
+        list[#list + 1] = { recipe = recipe, priority = priority }
+    end
+    for _, list in pairs(alternatives_cache) do
+        table.sort(list, function(a, b) return a.priority < b.priority end)
+    end
+    alternatives_recipe_count = count
+    return alternatives_cache
+end
+
+-- 纯显示用（悬停展开 / tooltip）：忽略科技与技能树解锁限制，按配方名或产物名找配方。
+-- 只用于展示原材料构成，不参与实际制作规划。
+function CraftUtil:DisplayRecipe(prefab)
+    local rec = GetValidRecipe(prefab)
+    if rec ~= nil and rec.ingredients ~= nil and #rec.ingredients > 0 then
+        return rec
+    end
+    local list = GetAlternatives()[prefab]
+    if list ~= nil then
+        for _, entry in ipairs(list) do
+            if entry.recipe.ingredients ~= nil and #entry.recipe.ingredients > 0 then
+                return entry.recipe
+            end
+        end
+    end
+    return nil
+end
+
 function CraftUtil:IngredientRecipe(builder, prefab, tech)
     local rec = GetValidRecipe(prefab)
-    if rec == nil then return nil end
-    if CanAccessRecipe(builder, prefab, rec, tech) then return rec end
-    if rec.forward_ingredients then
+    if rec ~= nil and CanAccessRecipe(builder, prefab, rec, tech) then return rec end
+    if rec ~= nil and rec.forward_ingredients then
         for _, v in ipairs(rec.forward_ingredients) do
             local r = GetValidRecipe(v)
             if r ~= nil and CanAccessRecipe(builder, v, r, tech) then return r end
+        end
+    end
+    local list = GetAlternatives()[prefab]
+    if list ~= nil then
+        for _, entry in ipairs(list) do
+            if entry.recipe ~= rec and CanAccessRecipe(builder, prefab, entry.recipe, tech) then
+                return entry.recipe
+            end
         end
     end
     return nil

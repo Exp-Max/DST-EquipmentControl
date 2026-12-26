@@ -1,8 +1,7 @@
 local InventoryUtil = require "util/inventoryutil"
 local PlayerUtil = require "util/playerutil"
-local ActionUtil = require "util/actionutil"
+local InputUtil = require "util/inpututil"
 local ConfigUtil = require "util/configutil"
-local TheInput = GLOBAL.TheInput
 local EQUIPSLOTS = GLOBAL.EQUIPSLOTS
 local TheNet = GLOBAL.TheNet
 
@@ -104,43 +103,31 @@ local function findNextValidEntity(entities, startIdx)
     return nil
 end
 
-local function InputPostInit(input)
-    if input.equipctrl_inited then
+-- 悬停过滤：官方 Input:OnUpdate 每帧刷新 hoverinst / entitiesundermouse 后，由 InputUtil
+-- 的 update 通道（通道 K）回调；命中可穿透实体时按原版顺序顺延到下一个候选并补推 hover 事件。
+local function FilterHoverEntity()
+    if not hasActiveFilters or InputUtil:IsMouseEnabled() then
         return
     end
-    input.equipctrl_inited = true
-    if TheNet:IsDedicated() then
+    local hoverinst = InputUtil:GetHoverInst()
+    if hoverinst == nil or not shouldFilterOut(hoverinst) then
         return
     end
-
-    local oldOnUpdate = input.OnUpdate
-    input.OnUpdate = function(self)
-        oldOnUpdate(self)
-
-        if not hasActiveFilters or not self.mouse_enabled then
-            return
+    local entities = TheInput:GetAllEntitiesUnderMouse()
+    local currentIdx = 1
+    for i = 1, #entities do
+        local ent = entities[i]
+        ent = ent and ent.client_forward_target or ent
+        if ent == hoverinst then
+            currentIdx = i
+            break
         end
+    end
 
-        if self.hoverinst and shouldFilterOut(self.hoverinst) then
-            local currentIdx = 1
-            if self.entitiesundermouse then
-                for i = 1, #self.entitiesundermouse do
-                    local ent = self.entitiesundermouse[i]
-                    ent = ent and ent.client_forward_target or ent
-                    if ent == self.hoverinst then
-                        currentIdx = i
-                        break
-                    end
-                end
-            end
-
-            local newinst = findNextValidEntity(self.entitiesundermouse, currentIdx + 1)
-
-            if newinst ~= self.hoverinst then
-                ActionUtil:PushHoverChange(self.hoverinst, newinst)
-                self.hoverinst = newinst
-            end
-        end
+    local newinst = findNextValidEntity(entities, currentIdx + 1)
+    if newinst ~= hoverinst then
+        InputUtil:PushHoverChange(hoverinst, newinst)
+        InputUtil:SetHoverInst(newinst)
     end
 end
 
@@ -158,9 +145,7 @@ end
 
 buildPriorityTables()
 
-AddClassPostConstruct("input", InputPostInit)
-AddPrefabPostInit("world", WorldPostInit)
-
-if TheInput and not TheInput.equipctrl_inited then
-    InputPostInit(TheInput)
+if not TheNet:IsDedicated() then
+    InputUtil:RegisterUpdateHandler(0, FilterHoverEntity)
 end
+AddPrefabPostInit("world", WorldPostInit)

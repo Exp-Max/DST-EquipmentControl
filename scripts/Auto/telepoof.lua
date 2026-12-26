@@ -11,10 +11,10 @@
 --                           / 空格以外的动作键 / 各模块自调的 DoAction
 --     · GetActionButtonAction  空格键（DoActionButton 不经 DoAction）
 --     · 点击 RPC           绕过 DoAction 直接发 RPC 的模组（autosoul 的"中键灵魂跳跃"
---                          就是这条：SendRPCToServer(RPC.LeftClick, ACTIONS.BLINK.code)）
+--                          就是这条：SendRPCToServer(RPC.RightClick, ACTIONS.BLINK.code)）
 --   三条派发路径上，策略只有这一份，各路径行为不会互相不一致。
 --   ⚠ rpc 层不计数：双击策略只在 press 层生效（第一次 press 被吞，第二次才放行）。
---     中键模块直接发的 LeftClick RPC 不会被要求点两次；关闭「沃拓克斯跳跃」后
+--     中键模块直接发的 RightClick RPC 不会被要求点两次；关闭「沃拓克斯跳跃」后
 --     press 层已放行灵魂跳跃，rpc 层也不会再把第一次右键的 RPC 吞掉。
 --
 -- 配置一律**实时**读 ConfigUtil.CONFIG（confighud 运行时改写后立即生效），
@@ -119,7 +119,7 @@ end
 --- 计数的来源白名单（语义见 actionutil 文件头通道 H）：只在 press 层计数。
 ---   "press" 真实按下：DoAction 系（鼠标左右键 / 排队论 / 各模块自调 DoAction）
 ---   "rpc"   绕过 DoAction 直接发的点击 RPC，一律不计数：
----           · autosoul 中键灵魂跳跃是 LeftClick RPC，没有对应 press，计数就等于要按两次中键；
+---           · autosoul 中键灵魂跳跃是 RightClick RPC，没有对应 press，计数就等于要按两次中键；
 ---           · 关闭「沃拓克斯跳跃」时 press 层已放行灵魂跳跃，rpc 层再计数就会把
 ---             第一次右键发出的 RPC 吞掉，等于关了开关还要点两下。
 ---           press 层放行后发出的 RPC 到这里直接放行，双击策略完全由 press 层决定。

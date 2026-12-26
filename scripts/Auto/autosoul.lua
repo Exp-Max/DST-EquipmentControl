@@ -18,15 +18,19 @@
 --                 客户端同样把结果写进 inst.wortox_inclination（由 SkillTreeUtil 统一读取）；
 --           scripts/prefabs/skilltree_wortox.lua:95 CalculateInclination 未倾斜时返回 nil（默认倾向）；
 --           scripts/prefabs/wortox_soul_common.lua:107 每个 wortox_soul_spawn 对应 1 个灵魂。
--- 工具层：库存/物品/技能树统一走 EC 的 InventoryUtil / ItemUtil / SkillTreeUtil（全局单例）。
+-- 工具层：库存/物品/技能树/输入统一走 EC 的 InventoryUtil / ItemUtil / SkillTreeUtil / InputUtil（全局单例）。
 --         EC util 没有「最近实体、距离钳制、准星、地面圈、悬停取物」能力，
 --         这些按 EC 其它 Auto 模块的惯例保留在模块内（见各段注释）。
 
 local InventoryUtil = require "util/inventoryutil"
 local ItemUtil = require "util/itemutil"
 local Say = require "util/say"
-local ActionUtil = require "util/actionutil"
+local InputUtil = require "util/inpututil"
 local ConfigUtil = require "util/configutil"
+
+-- 调试日志通道：由 LogUtil 统一管理，游戏内 /eclog soullog 临时开关
+local LogUtil = require "util/logutil"
+local soullog = LogUtil:Register("soullog", "[EC-AutoSoul]", "自动灵魂")
 
 -- =============================================
 -- 核心判定
@@ -527,24 +531,85 @@ local function UpdateLeapReticules(player)
     end
 end
 
+-- 服务端 OnRemoteRightClick (playercontroller.lua:5169) 会重算 DoGetMouseActions 校验
+-- BLINK.code：靠噬魂勋章跳时要求玩家已带 medal_blinker 标签，否则勋章模组
+-- MedalBlinkPointSpecialActions (medal_hook.lua:988) 不返回 BLINK，跳跃被丢弃。
+-- 中键首发的 BLINK RPC 会经 actionutil 的 clickRPCHandler 触发 automedal 的 BLINK
+-- 预切装备勋章，但装备走 stategraph、与 BLINK RPC 同帧时服务端尚未生效 →
+-- 首发只完成装备，等装备生效后补发一次跳跃 RPC（一次性任务，非轮询）。
+local LEAP_EQUIP_DELAY = 0.5
+
 local function ExecuteLeap(player, use_epic)
     local pp = player:GetPosition()
+    local x, z
 
     if use_epic then
         local epic = GetEpicTarget(player)
         if epic then
             local landing = CalcEpicLanding(pp, epic:GetPosition(), LEAP_CONFIG.MAX_LEAP_DISTANCE)
             if landing then
-                SendRPCToServer(RPC.LeftClick, ACTIONS.BLINK.code, landing.x, landing.z)
+                x, z = landing.x, landing.z
             end
-            return
+        end
+    else
+        local mousepos = TheInput:GetWorldPosition()
+        if mousepos then
+            local target = ClampLeapTarget(pp, mousepos, LEAP_CONFIG.MAX_LEAP_DISTANCE)
+            x, z = target.x, target.z
         end
     end
+    if x == nil then
+        soullog:Log("LEAP", "无落点 epic=%s", tostring(use_epic))
+        return
+    end
 
-    local mousepos = TheInput:GetWorldPosition()
-    if not mousepos then return end
-    local target = ClampLeapTarget(pp, mousepos, LEAP_CONFIG.MAX_LEAP_DISTANCE)
-    SendRPCToServer(RPC.LeftClick, ACTIONS.BLINK.code, target.x, target.z)
+    -- 诊断快照：判定能否靠灵魂/勋章跳，以及 automedal 预切接口与候选勋章状态
+    local soulstealer = PlayerUtil:HasTag(player, "soulstealer")
+    local souls = GetSoulCount(player)
+    local has_soul = soulstealer and souls > 0
+    local blinker_tag = PlayerUtil:HasTag(player, "medal_blinker")
+    local equipped = InventoryUtil:GetEquippedItem(EQUIPSLOTS.MEDAL)
+    local api = ConfigUtil:GetAutoMedalAPI()
+    local prefabs = api and api.GetMedalsByPlayerTag and api.GetMedalsByPlayerTag("medal_blinker")
+    local found = prefabs and api.FindMedal and api.FindMedal(prefabs)
+    soullog:Log("STATE", "x=%.1f z=%.1f epic=%s soulstealer=%s souls=%d blinker_tag=%s equipped=%s api=%s prefabs=[%s] find=%s",
+        x, z, tostring(use_epic), tostring(soulstealer), souls, tostring(blinker_tag),
+        equipped and equipped.prefab or "-", tostring(api ~= nil),
+        prefabs and table.concat(prefabs, ",") or "nil",
+        found and (found.prefab .. "#" .. tostring(found.GUID)) or "nil")
+
+    -- 首发 BLINK RPC：ACTIONS.BLINK 是右键动作（actions.lua:457 rmb=true），
+    -- 官方客户端走 RPC.RightClick、服务端 OnRemoteRightClick 只校验 rmb
+    -- （playercontroller.lua:5158/5176）；Exp_Max 原版 DoJump 亦同。
+    -- 用 RPC.LeftClick 会走 OnRemoteLeftClick 的左键兜底分支并设置 CONTROL_PRIMARY，
+    -- 沃托克斯灵魂跳跃在此路径下会被服务端丢弃。
+    soullog:Log("RPC", "首发 BLINK code=%s x=%.1f z=%.1f", tostring(ACTIONS.BLINK.code), x, z)
+    SendRPCToServer(RPC.RightClick, ACTIONS.BLINK.code, x, z)
+
+    -- 未佩戴勋章且非"沃拓克斯有灵魂直跳"：显式调 automedal 暴露的预切接口装备噬魂勋章。
+    -- 仅依赖 SendRPCToServer 的 clickRPCHandler 在实测中未触发装备（可能因其它模组覆写
+    -- SendRPCToServer 或动作屏蔽器），故此处直接走 api.AutoEquipMedal。
+    if not has_soul and not blinker_tag then
+        if api and api.AutoEquipMedal and prefabs then
+            soullog:Log("EQUIP", "显式 AutoEquipMedal prefabs=[%s]", table.concat(prefabs, ","))
+            api.AutoEquipMedal(prefabs)
+        else
+            soullog:Log("EQUIP", "无法预切：api/AutoEquipMedal/prefabs 缺失")
+        end
+        -- 装备走 stategraph、与首发 RPC 同帧时服务端尚未生效 → 延迟补发一次同落点跳跃。
+        soullog:Log("RETRY", "安排补发 delay=%.2f", LEAP_EQUIP_DELAY)
+        player:DoTaskInTime(LEAP_EQUIP_DELAY, function()
+            if player:IsValid() then
+                soullog:Log("RPC", "补发 BLINK code=%s x=%.1f z=%.1f blinker_tag=%s equipped=%s",
+                    tostring(ACTIONS.BLINK.code), x, z,
+                    tostring(PlayerUtil:HasTag(player, "medal_blinker")),
+                    (InventoryUtil:GetEquippedItem(EQUIPSLOTS.MEDAL) or {}).prefab or "-")
+                SendRPCToServer(RPC.RightClick, ACTIONS.BLINK.code, x, z)
+            else
+                soullog:Log("RETRY", "补发取消：玩家已失效")
+            end
+        end)
+    end
 end
 
 -- =============================================
@@ -608,8 +673,7 @@ local function HideHealingIndicator()
     end
 end
 
--- EC util 没有导出的「取悬停物品」能力（showmeutil 的同款函数是 local，
--- autocontainer 也各写一份），这里按本模块的单一用途保留最小实现。
+-- 悬停是否为灵魂：HUD 优先、世界实体兜底；输入查询统一走 InputUtil。
 local function IsMouseOverSoul()
     local target = TheInput:GetHUDEntityUnderMouse()
     if target then
@@ -710,6 +774,33 @@ local function DoNaughtySoulStore(player)
 end
 
 -- =============================================
+-- 中键灵魂跳跃：与 autocontainer 的中键收纳一致，文件加载期注册一次到
+-- InputUtil 的 mousebutton 全局源（inst=nil）。回调只用 ThePlayer，
+-- 不捕获具体玩家实体，换人/重进无需重注册；PushUnique 按函数身份去重。
+-- =============================================
+
+local function SetupMiddleClickLeap()
+    local function OnMiddleClick(button, down)
+        if not down then return end
+        if button ~= MOUSEBUTTON_MIDDLE then return end
+        local player = ThePlayer
+        if player == nil or not player:IsValid() then return end
+        local can = CanSoulJump(player)
+        local hud = TheInput:GetHUDEntityUnderMouse() ~= nil
+        soullog:Log("INPUT", "中键 can=%s hud=%s", tostring(can), tostring(hud))
+        if can and not hud then
+            local use_epic = TheInput:IsKeyDown(LEAP_MODIFIER_KEY)
+            ExecuteLeap(player, use_epic)
+            if auto_fix_jar then FixNosouljarSouls(player) end
+        end
+    end
+
+    InputUtil:RegisterInputHandler(nil, "mousebutton", MOUSEBUTTON_MIDDLE, 0, OnMiddleClick)
+end
+
+SetupMiddleClickLeap()
+
+-- =============================================
 -- 主初始化
 -- =============================================
 
@@ -746,7 +837,7 @@ local function InitSoulstealerFeatures(player)
         end)
 
         -- 修饰键按下 → 锁定当前最近 epic 目标，松开 → 解锁
-        ActionUtil:RegisterInputHandler(player, "key", LEAP_MODIFIER_KEY, 0, function(key, down)
+        InputUtil:RegisterInputHandler(player, "key", LEAP_MODIFIER_KEY, 0, function(key, down)
             if down then
                 if CanSoulJump(player) and not player._ec_autosoul_epic_locked then
                     local epic = FindEpicTarget(player, LEAP_CONFIG.MAX_LEAP_DISTANCE)
@@ -758,18 +849,6 @@ local function InitSoulstealerFeatures(player)
                 player._ec_autosoul_epic_locked = nil
             end
         end)
-
-        -- 中键跳跃改走 actionutil 通道 I 的 mousebutton 源，与中键收纳共用分发层
-        ActionUtil:RegisterInputHandler(player, "mousebutton", MOUSEBUTTON_MIDDLE, 0,
-            function(button, down, x, y)
-                if not down then return end
-                if button == MOUSEBUTTON_MIDDLE and CanSoulJump(player)
-                    and not TheInput:GetHUDEntityUnderMouse() then
-                    local use_epic = TheInput:IsKeyDown(LEAP_MODIFIER_KEY)
-                    ExecuteLeap(player, use_epic)
-                    if auto_fix_jar then FixNosouljarSouls(player) end
-                end
-            end)
 
         player:ListenForEvent("onremove", function()
             if player._ec_autosoul_leap_task then
@@ -835,6 +914,9 @@ local function Init()
     local player = ThePlayer
     if player == nil or player._ec_autosoul_init then return end
     player._ec_autosoul_init = true
+    -- 加载期若 TheInput 尚未就绪，InputUtil 的 mousebutton 监听会自动重试；
+    -- 进世界时再补一次幂等注册，确保监听一定装上（PushUnique 按函数身份去重）。
+    SetupMiddleClickLeap()
     InitSoulstealerFeatures(player)
 end
 ConfigUtil:AddAutoInit(Init)

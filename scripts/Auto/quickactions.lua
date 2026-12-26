@@ -1,6 +1,7 @@
 local InventoryUtil = require "util/inventoryutil"
 local ItemUtil = require "util/itemutil"
 local ActionUtil = require "util/actionutil"
+local InputUtil = require "util/inpututil"
 local WorldUtil = require "util/worldutil"
 local PlayerUtil = require "util/playerutil"
 local ConfigUtil = require "util/configutil"
@@ -1406,8 +1407,8 @@ local function Init()
     PlayerController._ec_quickactions_hooked = true
 
     -- 玩家主动按键行走时中止模组自动追踪脚印（模组行走与玩家自己按键移动不是一回事）。
-    -- 移动键按下沿统一走 actionutil 通道，不在业务里单写按键检测。
-    ActionUtil:RegisterMoveKeyHandler(ThePlayer, 0, function()
+    -- 移动键按下沿统一走 InputUtil，不在业务里单写按键检测。
+    InputUtil:RegisterMoveKeyHandler(ThePlayer, 0, function()
         KillThreadsWithID("TrackingThread")
     end)
 

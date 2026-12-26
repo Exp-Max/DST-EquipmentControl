@@ -8,7 +8,7 @@
 --   * 不引入 axisaligner 组件，不复用它的 sap_placerring 预制
 --
 
-local ActionUtil = require "util/actionutil"
+local InputUtil = require "util/inpututil"
 
 if GetModConfigData("RANGEINDICATOR_ENABLED") == false then
     return
@@ -240,12 +240,12 @@ local function ShowInspectRings(target, parent, key, source)
     end
 end
 
--- ====== 触发：悬停场景实体（经 actionutil 通道 J，非轮询） ======
+-- ====== 触发：悬停场景实体（经 InputUtil 悬停通道，非轮询） ======
 -- 官方顺序是先给新目标 mouseover、再给旧目标 mouseout；mouseout 必须核对身份，
--- 否则切换目标时会把新建的圈一起清掉。mousethrough 改写 hoverinst 时也经 actionutil 同序推送。
+-- 否则切换目标时会把新建的圈一起清掉。mousethrough 改写 hoverinst 时也经 InputUtil 同序推送。
 AddPrefabPostInitAny(function(inst)
     if TheNet:IsDedicated() then return end
-    ActionUtil:RegisterHoverHandler(inst, 0, function(_, hovering)
+    InputUtil:RegisterHoverHandler(inst, 0, function(_, hovering)
         if hovering then
             ShowInspectRings(inst, inst, inst, inst)   -- 场景来源 = 实体本身
         elseif inspect_key == inst then

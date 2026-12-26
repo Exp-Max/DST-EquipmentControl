@@ -32,7 +32,7 @@ local InsightUtil   = require "util/insightutil"
 local FileSystem    = require "util/filesystem"
 local Say           = require "util/say"
 local CameraUtil    = require "util/camerautil"
-local ActionUtil    = require "util/actionutil"
+local InputUtil     = require "util/inpututil"
 local Containers    = require "containers"
 local ConfigUtil    = require "util/configutil"
 
@@ -819,9 +819,9 @@ local function CM_SetupMiddleClickStore()
         return best
     end
 
-    -- 中键收纳迁移到 actionutil 通道 I 的 mousebutton 源；加载期注册用全局处理器，
+    -- 中键收纳迁移到 inpututil 通道 I 的 mousebutton 源；加载期注册用全局处理器，
     -- 与 autosoul 的中键跳跃共用同一条分发链（两者命中条件互斥）。
-    ActionUtil:RegisterInputHandler(nil, "mousebutton", MOUSEBUTTON_MIDDLE, 0,
+    InputUtil:RegisterInputHandler(nil, "mousebutton", MOUSEBUTTON_MIDDLE, 0,
         function(button, down, x, y)
             if not down then return end
             if button ~= MOUSEBUTTON_MIDDLE then return end
@@ -1211,8 +1211,8 @@ local function InitQuickMove()
 
     -- 中断（连续丢弃：库存 / 容器共用一个 drop_th）
     ThePlayer:ListenForEvent("newactiveitem", StopDrop)
-    -- WASD 走路不走 oncontrol，打断中心收不到；走 actionutil 的 movekey 通道。
-    ActionUtil:RegisterMoveKeyHandler(ThePlayer, 0, function()
+    -- WASD 走路不走 oncontrol，打断中心收不到；走 inpututil 的 movekey 通道。
+    InputUtil:RegisterMoveKeyHandler(ThePlayer, 0, function()
         StopDrop()
     end)
 

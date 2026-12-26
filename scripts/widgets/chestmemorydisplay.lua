@@ -8,7 +8,7 @@ local CONFIG = require("util/config").CONFIG
 local InventoryUtil = require "util/inventoryutil"
 local WorldUtil = require "util/worldutil"
 local CameraUtil = require "util/camerautil"
-local ActionUtil = require "util/actionutil"
+local InputUtil = require "util/inpututil"
 
 -- 官方 ui.xml：crafting_inventory_arrow_*_idle 的 UV 为 0.0308，
 -- 原 arrow2_*_down 为 0.0483；0.95 ≈ 原 0.6 的同屏尺寸（含点击热区）。
@@ -163,7 +163,7 @@ local ChestMemoryDisplay = Class(Widget, function(self, owner, module_state)
     owner:ListenForEvent("refresh", self.onrefreshfn)
     owner:ListenForEvent("itemget", self.onitemchangefn)
     owner:ListenForEvent("itemlose", self.onitemchangefn)
-    ActionUtil:RegisterHoverHandler(owner, 0, self.onmousehoverfn)
+    InputUtil:RegisterHoverHandler(owner, 0, self.onmousehoverfn)
 
     self:Hide()
     if self.ms.openedchest == self.owner then
@@ -538,7 +538,7 @@ function ChestMemoryDisplay:DoRemove(callcomponent)
             owner:RemoveEventCallback("refresh", self.onrefreshfn)
             owner:RemoveEventCallback("itemget", self.onitemchangefn)
             owner:RemoveEventCallback("itemlose", self.onitemchangefn)
-            ActionUtil:UnregisterHoverHandler(owner, self.onmousehoverfn)
+            InputUtil:UnregisterHoverHandler(owner, self.onmousehoverfn)
         else
             self:UpdateSavedData()
         end

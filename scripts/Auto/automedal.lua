@@ -2,10 +2,15 @@ local InventoryUtil = require "util/inventoryutil"
 local PlayerUtil = require "util/playerutil"
 local ItemUtil = require "util/itemutil"
 local ActionUtil = require "util/actionutil"
+local InputUtil = require "util/inpututil"
 local WorldUtil = require "util/worldutil"
 local ConfigUtil = require "util/configutil"
 local ShowMeUtil = require "util/showmeutil"
 local InsightUtil = require "util/insightutil"
+
+-- 调试日志通道：由 LogUtil 统一管理，游戏内 /eclog amlog 临时开关
+local LogUtil = require "util/logutil"
+local amlog = LogUtil:Register("amlog", "[EC-AutoMedal]", "自动勋章")
 
 -- =============================================
 -- 勋章常量配置表
@@ -899,8 +904,11 @@ local function AutoEquipItem(prefabs, slot, no_fusion, direct_equip)
 
     if slot == EQUIPSLOTS.MEDAL then
         item = FindMedal(prefabs, no_fusion)
+        amlog:Log("LOOKUP", "want=[%s] found=%s", table.concat(prefabs, ","),
+            item and (item.prefab .. "#" .. tostring(item.GUID)) or "nil")
         -- FindMedal 已含打开容器（含勋章盒）：盒内勋章可直接佩戴，无需取回背包
         if not item then
+            amlog:Log("SKIP", "未找到候选勋章 want=[%s]", table.concat(prefabs, ","))
             return nil
         end
         if IsSameAsEquippedMedal(item) then return true end
@@ -921,8 +929,10 @@ local function AutoEquipItem(prefabs, slot, no_fusion, direct_equip)
             local action_set, event_set = GetContextSets()
             local cand_eff = GetEffectivePrefab(item)
             local eq_eff = GetEffectivePrefab(equipped)
-            if GetContextLevel(cand_eff, action_set, event_set)
-                < GetContextLevel(eq_eff, action_set, event_set) then
+            local cand_lv = GetContextLevel(cand_eff, action_set, event_set)
+            local eq_lv = GetContextLevel(eq_eff, action_set, event_set)
+            if cand_lv < eq_lv then
+                amlog:Log("SKIP", "上下文拦截 cand=%s(%d) < eq=%s(%d)", cand_eff, cand_lv, eq_eff, eq_lv)
                 return true
             end
             -- 海上守护：踏水勋章优先级最高。单踏水不可被任何勋章换下（落水）；
@@ -977,6 +987,7 @@ local function AutoEquipItem(prefabs, slot, no_fusion, direct_equip)
             local container = equipped.replica and equipped.replica.container
             local empty_slot = container and FindEmptySlotInContainer(container)
             if empty_slot then
+                amlog:Log("FUSION", "空槽直换 item=%s slot=%s", item.prefab, tostring(empty_slot))
                 InventoryUtil:SendEquipAction(ACTIONS.WEARMEDAL, item, "workshop-1909182187")
             elseif direct_equip or InventoryUtil:GetActiveItem() ~= nil then
                 -- 鼠标持有物品时，换位链路（SwapMedalIntoTargetBox/BatchSwap）会被自身的
@@ -984,12 +995,16 @@ local function AutoEquipItem(prefabs, slot, no_fusion, direct_equip)
                 -- 统一改走 WEARMEDAL 直接佩戴（满箱时顶替同型目标槽），不经过鼠标中转。
                 -- 空手仍走下方 PickRemovableContent + SwapMedalIntoTargetBox 的精确连线。
                 -- direct_equip 保留为显式强制入口；是否手持物品由这里统一判定，不再逐个 def 标记。
+                amlog:Log("FUSION", "满箱直戴 item=%s direct=%s", item.prefab, tostring(direct_equip))
                 InventoryUtil:SendEquipAction(ACTIONS.WEARMEDAL, item, "workshop-1909182187")
             else
                 local victim, victim_slot = PickRemovableContent(equipped, {}, nil, GetEffectivePrefab(item))
                 if victim and victim_slot then
+                    amlog:Log("FUSION", "精确换位 item=%s victim=%s slot=%s", item.prefab,
+                        victim.prefab, tostring(victim_slot))
                     SwapMedalIntoTargetBox(equipped, item, victim_slot, victim)
                 else
+                    amlog:Log("SKIP", "融合箱无 victim 可换出 item=%s", item.prefab)
                     return true
                 end
             end
@@ -1004,10 +1019,12 @@ local function AutoEquipItem(prefabs, slot, no_fusion, direct_equip)
         local item_keeps_tw = item.prefab == "treadwater_certificate"
             or IsPrefabInFusion(item, "treadwater_certificate")
         if not item_keeps_tw then
+            amlog:Log("SKIP", "海上踏水保护：拒绝整体替换 item=%s", item.prefab)
             return true
         end
     end
 
+    amlog:Log("EQUIP", "WEARMEDAL item=%s (want=[%s])", item.prefab, table.concat(prefabs, ","))
     ConfigUtil:AutoEquip("MEDAL", item)
     return true
 end
@@ -1611,6 +1628,10 @@ local MEDAL_ACTION_RULES = {
     BLINK = {
         function(b)
             if b.invobject ~= nil then return end
+            -- 沃托克斯有灵魂时靠官方灵魂跳跃直跳，不切噬魂勋章：
+            -- 同帧装备 RPC 会让服务端 DoAction 因 busy 丢弃 BLINK，导致中键不跳。
+            if PlayerUtil:HasTag(ThePlayer, "soulstealer")
+                and InventoryUtil:Has("wortox_soul", 1, false) then return end
             local prefabs = GetMedalsByPlayerTag("medal_blinker")
             if prefabs then AutoEquipMedal(prefabs) end
         end,
@@ -1684,6 +1705,9 @@ local function HandleAction(buffaction)
         return
     end
     local action_id = ActionUtil:GetActionId(buffaction)
+    amlog:Log("ACTION", "id=%s target=%s inv=%s", tostring(action_id),
+        buffaction.target and buffaction.target.prefab or "-",
+        buffaction.invobject and buffaction.invobject.prefab or "-")
 
     if not ActionUtil:ShouldProcessAction(action_id) then
         return
@@ -1964,13 +1988,13 @@ local function Init(PlayerController, inst)
     -- 1. 钩子 OnControl：鼠标点击触发勋章切换
     -- OnControl 在 OnLeftClick/OnRightClick 之前执行，可抢先处理勋章切换。
     -- 同时处理 CONTROL_PRIMARY（左键）和 CONTROL_SECONDARY（右键），统一入口。
-    -- 迁移到 actionutil 的「TheInput 输入层」（RegisterControlHandler = 通道 I 的 control 源）：
+    -- 迁移到 InputUtil 的「TheInput 输入层」（RegisterControlHandler = control 源）：
     --   排队论(2873533916)用实例级 OnControl 在按住队列键时直接 return，把整条 OnControl 后半段吃掉，
     --   因此任何"包装 pc.OnControl"的做法（不管是类级还是更早的实例级）都会被它遮蔽
-    --   —— 这正是"点击切勋章失效"的根因。通道 I 骑在输入事件总线上，注册时机早于
+    --   —— 这正是"点击切勋章失效"的根因。InputUtil 骑在输入事件总线上，注册时机早于
     --   playercontroller 自己 Activate() 时才注册的监听器，必定先跑且不可能被遮蔽。
-    --   代价：通道 I 只能"抢跑"，不能否决后续处理；原实现本来也只是抢跑（末尾总会调 _OnControl）。
-    ActionUtil:RegisterControlHandler(inst, 0, function(self, control, down)
+    --   代价：输入事件总线只能"抢跑"，不能否决后续处理；原实现本来也只是抢跑（末尾总会调 _OnControl）。
+    InputUtil:RegisterControlHandler(inst, 0, function(self, control, down)
         if not down then return end
 
         if control == CONTROL_PRIMARY then
@@ -2011,9 +2035,9 @@ local function Init(PlayerController, inst)
     -- 使用实例级钩子（而非原型级），确保与其他 AddClassPostConstruct 实例钩子独立共存
     local pc = inst.components.playercontroller
     if pc then
-        -- WASD 移动键的按下沿由 actionutil 通道 I 统一提供（官方不把 WASD 当 oncontrol 派发），
+        -- WASD 移动键的按下沿由 InputUtil 统一提供（官方不把 WASD 当 oncontrol 派发），
         -- 这里只做勋章侧的守卫与 WALKTO 动作映射。
-        ActionUtil:RegisterMoveKeyHandler(inst, 0, function(self)
+        InputUtil:RegisterMoveKeyHandler(inst, 0, function(self)
             if PlayerUtil:IsControlPressed(CONTROL_ATTACK) or self:IsAOETargeting() then return end
             HandleAction({ action = { id = "WALKTO" } })
         end)
@@ -2161,3 +2185,52 @@ local function Init(PlayerController, inst)
 end
 
 AddComponentPostInit("playercontroller", Init)
+
+-- =============================================
+-- 调试入口：按需快照 AutoMedal:Dump() + 临时日志开关 /amlog
+-- 与 SkillTreeUtil:Dump() 同范式，零常驻开销，仅客户端本地生效
+-- =============================================
+local function DumpMedalState()
+    local function keys(set)
+        if not set then return "-" end
+        local list = {}
+        for pf in pairs(set) do list[#list + 1] = pf end
+        table.sort(list)
+        return table.concat(list, ", ")
+    end
+    local function sources(t)
+        local list = {}
+        for k, src in pairs(t) do
+            local alive = (not src.check or src.check()) and "ON" or "OFF"
+            list[#list + 1] = k .. "[" .. alive .. "]:" .. table.concat(src.prefabs or {}, ",")
+        end
+        table.sort(list)
+        return #list > 0 and table.concat(list, "; ") or "-"
+    end
+    local equipped = GetEquippedMedal()
+    local action_set, event_set = GetContextSets()
+    local now = GetTime()
+    LogUtil:DumpHeader("AutoMedal 快照")
+    LogUtil:DumpLine("已装备: " .. (equipped and (equipped.prefab
+        .. (ItemUtil:HasTag(equipped, "multivariate_certificate") and " [融合箱]" or "")) or "-"))
+    if equipped and ItemUtil:HasTag(equipped, "multivariate_certificate") then
+        LogUtil:DumpLine("融合箱内: " .. keys(ReadFusionContents(equipped)))
+    end
+    LogUtil:DumpLine("动作来源: " .. sources(_action_sources))
+    LogUtil:DumpLine("环境来源: " .. sources(_event_sources))
+    LogUtil:DumpLine("有效动作集: " .. keys(action_set))
+    LogUtil:DumpLine("有效环境集: " .. keys(event_set))
+    LogUtil:DumpLine("状态: swap_chain=" .. tostring(_swap_chain_active)
+        .. " attack_chain=" .. tostring(_attack_chain_running)
+        .. " hazard=" .. tostring(_hazard_active)
+        .. " attack_cd=" .. (_attack_swap_time and string.format("%.2fs", now - _attack_swap_time) or "-"))
+    LogUtil:DumpLine("环境: 温度=" .. tostring(PlayerUtil:GetTemperature())
+        .. " 海上=" .. tostring(PlayerUtil:IsOnOcean(false))
+        .. " 日志=" .. (amlog:IsEnabled() and "ON" or "OFF"))
+    LogUtil:DumpFooter()
+end
+automedal_api.Dump = DumpMedalState
+GLOBAL.AutoMedal = automedal_api
+
+-- 由 mod 环境注入 AddUserCommand（require 环境无此 mod API）安装通用 /eclog 命令
+LogUtil:InstallCommands(AddUserCommand)

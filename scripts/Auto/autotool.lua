@@ -17,6 +17,7 @@ local ItemUtil = require "util/itemutil"
 local PlayerUtil = require "util/playerutil"
 local ActionUtil = require "util/actionutil"
 local WorldUtil = require "util/worldutil"
+local InputUtil = require "util/inpututil"
 local ConfigUtil = require "util/configutil"
 
 -- 帧级库存快照缓存：放置/建造模式下 DoGetMouseActions 每帧被调用，
@@ -355,7 +356,7 @@ local function ModifyMouseActions(self, position, target, lmb, rmb)
     -- self = playeractionpicker 组件，self.inst = ThePlayer
 
     if not target then
-        target = GLOBAL.TheInput:GetWorldEntityUnderMouse()
+        target = TheInput:GetWorldEntityUnderMouse()
     end
 
     local activeItem = InventoryUtil:GetActiveItem()
@@ -564,7 +565,7 @@ AddClassPostConstruct("components/playercontroller", function(self)
                 end
                 local act = GLOBAL.BufferedAction(inst, target, action, tool, position)
                 act.preview_cb = function()
-                    local isreleased = not GLOBAL.TheInput:IsControlPressed(ctrl)
+                    local isreleased = not TheInput:IsControlPressed(ctrl)
                     GLOBAL.SendRPCToServer(rpc, action.code, pos_x, pos_z, target,
                         nil, isreleased, controlmods, nil, action.mod_name,
                         platform, platform ~= nil)

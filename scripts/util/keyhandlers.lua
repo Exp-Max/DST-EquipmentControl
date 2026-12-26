@@ -1,27 +1,14 @@
--- 按键注册服务（基于官方 TheInput API，无猴子补丁）
+-- 按键注册服务（基于 InputUtil 的 key 源，不直接访问 TheInput）
 -- 用法: local KH = require("util/keyhandlers")
 --       KH.AddKey(KEY_F1, function() ... end)
 --       KH.RemoveKey(KEY_F1, fn)
 
+local InputUtil = require("util/inpututil")
+
 local KeyHandlers = {}
 
--- 每个按键的状态: { fn_down, fn_up, down_handler, up_handler, subscribers = {fn, ...} }
+-- 每个按键的状态: { fn, subscribers = {fn, ...} }
 local _states = {}
-
--- 为指定按键创建按键处理函数（闭包捕获 debounce 状态）
-local function _makeDown(key)
-    return function()
-        local state = _states[key]
-        if not state then return end
-        for i = 1, #state.subscribers do
-            state.subscribers[i]()
-        end
-    end
-end
-
-local function _makeUp(key)
-    return function() end
-end
 
 --- 注册按键回调
 --- @param key  number  KEY_* 常量
@@ -32,15 +19,16 @@ function KeyHandlers.AddKey(key, fn)
     local state = _states[key]
     if not state then
         state = {
-            fn_down      = _makeDown(key),
-            fn_up        = _makeUp(key),
-            down_handler = nil,
-            up_handler   = nil,
-            subscribers  = {},
+            subscribers = {},
         }
+        state.fn = function(_, down)
+            if not down then return end
+            for i = 1, #state.subscribers do
+                state.subscribers[i]()
+            end
+        end
         _states[key] = state
-        state.down_handler = TheInput:AddKeyDownHandler(key, state.fn_down)
-        state.up_handler = TheInput:AddKeyUpHandler(key, state.fn_up)
+        InputUtil:RegisterInputHandler(nil, "key", key, 0, state.fn)
     end
     table.insert(state.subscribers, fn)
 end
@@ -62,8 +50,7 @@ function KeyHandlers.RemoveKey(key, fn)
     end
 
     if #state.subscribers == 0 then
-        if state.down_handler then state.down_handler:Remove() end
-        if state.up_handler then state.up_handler:Remove() end
+        InputUtil:UnregisterInputHandler(nil, "key", key, state.fn)
         _states[key] = nil
     end
 end

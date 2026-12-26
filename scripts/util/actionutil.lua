@@ -5,9 +5,9 @@
 -- mod 专属 API，而 require 环境是游戏全局表、strict.lua 下这些 mod 全局未声明，加载期即报错。
 -- modmain 会把 ActionUtil 写入 package.loaded，其它模块仍可 require("util/actionutil")。
 --
+-- 输入（TheInput 查询 / 输入事件 / 悬停）已独立到 util/inpututil.lua（InputUtil），本文件只保留动作层。
+--
 -- 本体入口索引（按游戏对象与原生方法组织；注册接口对照到实际挂点）：
---   TheInput: AddGeneralControlHandler / AddMouseButtonHandler / AddMoveHandler / AddKeyHandler
---     → RegisterInputHandler（RegisterControlHandler 是 control 通配注册的兼容入口）。
 --   PlayerActionPicker:
 --     GetInventoryActions → RegisterInventoryActionsModifier；
 --     GetUseItemActions → RegisterUseItemActionsModifier。
@@ -16,9 +16,9 @@
 --   PlayerController: OnLeftClick / OnRightClick → RegisterLeftClickHandler / RegisterRightClickHandler。
 --     DoAction → RegisterDoActionInterceptor；DoActionButton → RegisterActionButtonHandler；
 --     GetAttackTarget → RegisterAttackTargetHandler。动作键绕过 DoAction。
---     客户端点击 RPC 由 DoAction 回调发出；SendRPCToServer(LeftClick/RightClick/ActionButton/AttackButton) → RegisterClickRPCHandler / 动作屏蔽器 / 隔空强制。
+--     客户端点击 RPC 由 DoAction 回调发出；SendRPCToServer(LeftClick/RightClick) → RegisterClickRPCHandler / 动作屏蔽器。
+--     【隔空强制已注释】原 SendRPCToServer(LeftClick/RightClick/ActionButton/AttackButton) 的隔空补发逻辑已停用。
 --   物品栏格子: InvSlot:UseItem / Inspect → replica.inventory:UseItemFromInvTile / InspectItemFromInvTile → RegisterInventoryItemHandler。
---   实体悬停: TheInput 推送 mouseover / mouseout；RegisterHoverHandler 监听事件，PushHoverChange 供改写悬停目标时复用。
 --   跨入口策略: RegisterActionBlocker / BlockAction / IsActionBlockedFor 检查执行、动作键与点击 RPC；
 --     RegisterActionPointSnap 处理点击、DoAction、GetPlatformRelativePosition 与 GetRemotePredictPositionExternal。
 --   动作判断、目标解析与频率控制是辅助函数，不对应额外的本体入口。
@@ -31,6 +31,8 @@
 --  · 支持 priority 的处理器按 priority 升序执行，同优先级按注册顺序
 --  · 动作属于左键还是右键一律问游戏：componentactions.lua:3174
 --    EntityScript:IsActionValid(action, right)；只看 Action.rmb 会漏掉 HAMMER（无 rmb 字段但必须 right=true）。
+local InputUtil = require("util/inpututil")
+
 ActionUtil = {}
 
 local unpack_fn = GLOBAL.unpack or unpack
@@ -118,11 +120,11 @@ function ActionUtil:ResolveHeldItemTarget(pc, opts)
     local active = inventory ~= nil and inventory:GetActiveItem() or nil
 
     local position = opts.position
-    if position == nil and TheInput ~= nil then
+    if position == nil then
         position = TheInput:GetWorldPosition()
     end
 
-    local mouse = TheInput ~= nil and TheInput:GetWorldEntityUnderMouse() or nil
+    local mouse = TheInput:GetWorldEntityUnderMouse()
     if not IsLiveEntity(mouse) then mouse = nil end
     local opt_target = opts.target
     if not IsLiveEntity(opt_target) then opt_target = nil end
@@ -230,7 +232,7 @@ end
 local CHANNELS = {
     "lmb", "rmb", "invitem", "invactions", "useitemactions",
     "mouse", "clickactions", "snap", "doaction", "actionbutton", "attacktarget",
-    "blockers", "hover", "input",
+    "blockers",
 }
 
 local registries = setmetatable({}, { __mode = "k" })
@@ -438,11 +440,11 @@ end
 
 -- =============================================
 -- [7] 点击 RPC 派发（通道 E）
--- 覆盖客户端 SendRPCToServer(LeftClick/RightClick/ActionButton/AttackButton)：
+-- 覆盖客户端 SendRPCToServer(LeftClick/RightClick)：
 -- 正式发往服务端前跑屏蔽器（source="rpc"）与通知型处理器。
 -- 主机端本地点击不走 RPC，由 DoAction 层覆盖；排队论没有独立派发路径，无需额外钩子。
--- 隔空强制：noforce=true（关预测）时先放行让服务端寻路，走近官方 rangecheckfn 阈值后
--- 重发 forced RPC 原地执行；阈值全部取自动作对象，不硬编码距离。
+-- 【隔空强制已注释】noforce=true（关预测）时改为强制原地执行、补发 forced RPC 的逻辑已停用，
+-- 恢复服务端寻路语义，避免与排队论的 Wait/stalled 判据冲突。
 -- =============================================
 
 local clickRPCInstalled = false
@@ -480,6 +482,7 @@ local function ResolveActionId(action_code, mod_name)
     return action and action.id or nil
 end
 
+--[[ 【隔空强制已注释】整段停用，保留备查；恢复前需同步恢复 InstallClickRPC 与 [14] 挂载点。
 -- 隔空强制的阈值一律问官方
 -- 普通 canforce 动作用 action.rangecheckfn（服务端 forced 分支用的同一个函数）；
 -- ATTACK 没有 rangecheckfn，用 replica.combat:CanHitTarget（官方武器射程公式）。
@@ -551,19 +554,20 @@ local function InstallRemoteForceMonitor(pc, inst)
         return old_onupdate(self, dt, ...)
     end
 end
+--]]
 
 local function InstallClickRPC()
     if clickRPCInstalled then return end
     clickRPCInstalled = true
     local _orig = SendRPCToServer
-    sendRPC_orig = _orig
-    local params_by_rpc = GetForceRPCParams()
+    -- 【隔空强制已注释】sendRPC_orig = _orig
+    -- 【隔空强制已注释】local params_by_rpc = GetForceRPCParams()
     -- 写必须走 GLOBAL.*：mod 环境只挂了 __index 回退到 _G，没有 __newindex，
     -- 裸赋值只写到 mod 环境自己的表上，拦不到官方/其它 mod 的调用。
     GLOBAL.SendRPCToServer = function(rpc, ...)
-        local params = params_by_rpc[rpc]
-        if params == nil then return _orig(rpc, ...) end
-        local nargs = select("#", ...)
+        -- 【隔空强制已注释】local params = params_by_rpc[rpc]
+        -- 【隔空强制已注释】if params == nil then return _orig(rpc, ...) end
+        -- 【隔空强制已注释】local nargs = select("#", ...)
         local args = { ... }
         local player = ThePlayer
         -- 新的实质点击（非「按键按下」空 RPC）取消上一次待触发，避免走位途中原地补发旧动作。
@@ -573,14 +577,14 @@ local function InstallClickRPC()
         if rpc == RPC.LeftClick or rpc == RPC.RightClick then
             local is_right = rpc == RPC.RightClick
             local action_code = args[1]
-            local target = args[params.target]
-            local mod_name = args[params.mod_name]
+            local target = args[4]
+            local mod_name = args[is_right and 9 or 8]
             local action_id = ResolveActionId(action_code, mod_name)
             if action_code and DispatchClickHandlers(action_id, target, is_right) then
                 return
             end
         end
-        -- 只在关预测（noforce=true）时介入；预测开启时服务端本就 forced，无需改写。
+        --[[ 【隔空强制已注释】只在关预测（noforce=true）时介入；预测开启时服务端本就 forced，无需改写。
         if args[params.force] == true then
             local mod_name = params.mod_name and args[params.mod_name] or nil
             local action_code = params.code and args[params.code] or ACTIONS.ATTACK.code
@@ -594,7 +598,8 @@ local function InstallClickRPC()
                 end
             end
         end
-        return _orig(rpc, unpack_fn(args, 1, nargs))
+        --]]
+        return _orig(rpc, ...)
     end
 end
 
@@ -634,7 +639,7 @@ local function InstallSnapPositionHooks(pc, inst)
         -- DROP inventory actions are pushed straight to locomotor, bypassing DoAction.
         -- On a host there may be no remote prediction yet; use the cursor point so the
         -- registered DROP snap handler can align the same position shown by the grid.
-        if v == nil and TheInput ~= nil
+        if v == nil
             and self.LMBaction ~= nil and self.LMBaction.action == ACTIONS.DROP then
             v = TheInput:GetWorldPosition()
         end
@@ -677,7 +682,7 @@ local function InstallDoActionHooks(pc, inst)
         local v
         if HasSnapHandlers(inst) and buffaction ~= nil then
             local pt = buffaction.GetActionPoint and buffaction:GetActionPoint()
-                or (TheInput ~= nil and TheInput:GetWorldPosition())
+                or TheInput:GetWorldPosition()
             v = RunSnapHandlers(inst, self, buffaction, pt)
             if v ~= nil then
                 self._ec_snappoint = v
@@ -833,7 +838,7 @@ local function MakeClickWrapper(handlers, pc, which)
             or not down
             or self:IsAOETargeting()
             or not self:IsEnabled()
-            or (TheInput ~= nil and TheInput:GetHUDEntityUnderMouse() ~= nil)
+            or TheInput:GetHUDEntityUnderMouse() ~= nil
             or self.placer_recipe ~= nil then
             return _orig(self, down, ...)
         end
@@ -855,21 +860,13 @@ local function MakeClickWrapper(handlers, pc, which)
         local pt = act ~= nil and act.GetActionPoint ~= nil and act:GetActionPoint() or nil
         -- A plain DROP often has no BufferedAction point. Its native click path reads
         -- the cursor from TheInput, so supply that point to the shared snap pipeline.
-        if pt == nil and act ~= nil and act.action == ACTIONS.DROP and TheInput ~= nil then
+        if pt == nil and act ~= nil and act.action == ACTIONS.DROP then
             pt = TheInput:GetWorldPosition()
         end
         local snapped = pt ~= nil and RunSnapHandlers(self.inst, self, act, pt) or nil
         if snapped ~= nil then
             if act.SetActionPoint ~= nil then act:SetActionPoint(snapped) end
-            local input = TheInput
-            if input ~= nil then
-                local own = rawget(input, "GetWorldPosition")
-                input.GetWorldPosition = function() return snapped end
-                local results = { pcall(_orig, self, down, ...) }
-                input.GetWorldPosition = own
-                if not results[1] then error(results[2], 2) end
-                return unpack_fn(results, 2)
-            end
+            return InputUtil:WithWorldPosition(snapped, _orig, self, down, ...)
         end
         return _orig(self, down, ...)
     end
@@ -1143,202 +1140,7 @@ function ActionUtil:RegisterClickRPCHandler(fn)
 end
 
 -- =============================================
--- [14] 通道 I：TheInput 统一输入层
--- 官方输入事件（input.lua 的 oncontrol/onmousebutton/onmove/onkey）共用同一套注册与分发：
---   RegisterInputHandler(inst, source, key, priority, fn)
--- source 对应 AddGeneralControlHandler / AddMouseButtonHandler / AddMoveHandler / AddKeyHandler。
--- 官方 EventProcessor 忽略返回值（events.lua:42-49），故 fn 返回 "stop" 只停 EC 内部后续处理器，
--- 不能否决前端/其它模组；否决动作请用通道 H。
--- 不包装 pc.OnControl：排队论实例级包装会遮蔽（原通道 I 的原因不变）。
--- 契约：control fn(pc, control, down)；其余 source fn(key, ...)。
--- =============================================
-
-local INPUT_SOURCES = {
-    control     = "AddGeneralControlHandler",
-    mousebutton = "AddMouseButtonHandler",
-    move        = "AddMoveHandler",
-    key         = "AddKeyHandler",
-}
-
-local inputListenersInstalled = {}
-local globalInputHandlers = {}
-
-local function RunInputList(list, ...)
-    if list == nil then return false end
-    for _, h in ipairs(list) do
-        if h.fn(...) == "stop" then return true end
-    end
-    return false
-end
-
-local function RunInputHandlers(inst, source, key, ...)
-    local inst_handlers = inst ~= nil and registries[inst] or nil
-    inst_handlers = inst_handlers ~= nil and inst_handlers.input and inst_handlers.input[source] or nil
-    local global_handlers = globalInputHandlers[source]
-    if inst_handlers == nil and global_handlers == nil then return end
-    if inst_handlers ~= nil then
-        if RunInputList(inst_handlers["*"], ...) then return end
-        if key ~= nil and key ~= "*" and RunInputList(inst_handlers[key], ...) then return end
-    end
-    if global_handlers ~= nil then
-        if RunInputList(global_handlers["*"], ...) then return end
-        if key ~= nil and key ~= "*" then RunInputList(global_handlers[key], ...) end
-    end
-end
-
-local function HasInputHandlers(source, key)
-    local reg = ThePlayer ~= nil and registries[ThePlayer] or nil
-    local inst_handlers = reg ~= nil and reg.input ~= nil and reg.input[source] or nil
-    local global_handlers = globalInputHandlers[source]
-    local has = function(handlers)
-        if handlers == nil then return false end
-        if handlers["*"] ~= nil and #handlers["*"] > 0 then return true end
-        return key ~= nil and handlers[key] ~= nil and #handlers[key] > 0
-    end
-    return has(inst_handlers) or has(global_handlers)
-end
-
-local function InstallInputListener(source)
-    if inputListenersInstalled[source] then return true end
-    local add_name = INPUT_SOURCES[source]
-    if add_name == nil or TheInput == nil or TheInput[add_name] == nil then return false end
-    inputListenersInstalled[source] = true
-    TheInput[add_name](TheInput, function(key, ...)
-        if not HasInputHandlers(source, key) then return end
-        local inst = ThePlayer
-        if source == "control" then
-            if inst == nil or inst.components == nil then return end
-            local pc = inst.components.playercontroller
-            if pc == nil or IsPaused() or not pc:IsEnabled() then return end
-            RunInputHandlers(inst, source, key, pc, key, ...)
-        else
-            RunInputHandlers(inst, source, key, key, ...)
-        end
-    end)
-    return true
-end
-
---- @param fn function(...)；control 源签名为 function(pc, control, down)
-function ActionUtil:RegisterInputHandler(inst, source, key, priority, fn)
-    assert(INPUT_SOURCES[source] ~= nil, "RegisterInputHandler: unknown source " .. tostring(source))
-    local handlers
-    if inst == nil then
-        globalInputHandlers[source] = globalInputHandlers[source] or {}
-        handlers = globalInputHandlers[source]
-    else
-        handlers = GetRegistry(inst).input
-        handlers[source] = handlers[source] or {}
-    end
-    local slot = key == nil and "*" or key
-    handlers[slot] = handlers[slot] or {}
-    if inst == nil then
-        PushUnique(handlers[slot], priority, fn)
-    else
-        InsertSorted(handlers[slot], priority, fn)
-    end
-    -- 极少数情况下本文件加载时 TheInput 还没建好：退一帧再试（有次数上限）
-    local retry_inst = inst or ThePlayer
-    if not InstallInputListener(source) and retry_inst ~= nil and retry_inst.DoTaskInTime then
-        local tries = retry_inst._ec_input_listener_retries or 0
-        if tries < 30 then
-            retry_inst._ec_input_listener_retries = tries + 1
-            retry_inst:DoTaskInTime(0, function()
-                if InstallInputListener(source) then retry_inst._ec_input_listener_retries = nil end
-            end)
-        end
-    end
-end
-
---- 兼容既有调用点（automedal）：control 通配符注册
-function ActionUtil:RegisterControlHandler(inst, priority, fn)
-    ActionUtil:RegisterInputHandler(inst, "control", nil, priority, fn)
-end
-
--- WASD 移动键不走 oncontrol：官方 playercontroller 在 OnUpdate 里用 IsControlPressed 轮询。
--- 这里从它已有的每帧更新取按下沿，分发给 movekey 处理器，不新建常驻轮询任务。
--- 契约 fn(pc)，只在按下沿触发一次。
-local moveKeyListenersInstalled = setmetatable({}, { __mode = "k" })
-
-local function InstallMoveKeyListener(inst)
-    if moveKeyListenersInstalled[inst] then return true end
-    local pc = inst.components and inst.components.playercontroller
-    if pc == nil or type(pc.OnUpdate) ~= "function" then return false end
-    moveKeyListenersInstalled[inst] = true
-    local old_onupdate = pc.OnUpdate
-    local was_down = false
-    pc.OnUpdate = function(self, dt, ...)
-        local enabled = not IsPaused() and self:IsEnabled()
-        local down = enabled and self:IsAnyOfControlsPressed(
-            CONTROL_MOVE_UP, CONTROL_MOVE_DOWN, CONTROL_MOVE_LEFT, CONTROL_MOVE_RIGHT)
-        if down and not was_down then
-            RunInputHandlers(inst, "movekey", nil, self)
-        end
-        was_down = down
-        return old_onupdate(self, dt, ...)
-    end
-    return true
-end
-
---- 注册 WASD 移动键按下沿：fn(pc)
-function ActionUtil:RegisterMoveKeyHandler(inst, priority, fn)
-    RequireInstance(inst, "RegisterMoveKeyHandler")
-    local handlers = GetRegistry(inst).input
-    handlers.movekey = handlers.movekey or {}
-    handlers.movekey["*"] = handlers.movekey["*"] or {}
-    InsertSorted(handlers.movekey["*"], priority, fn)
-    InstallMoveKeyListener(inst)
-end
-
-InstallInputListener("control")
-
--- =============================================
--- [15] 通道 J：实体鼠标移入 / 移出
--- 官方 input.lua:559-569 对悬停实体推 mouseover、对旧实体推 mouseout（先 over 后 out）。
--- 这里统一提供监听分发与改写 hoverinst 时的事件推送，业务只关心 hovering 布尔。
--- 契约 fn(inst, hovering)
--- =============================================
-
-local function InstallHoverListeners(inst)
-    if inst == nil or inst._ec_hover_installed then return end
-    inst._ec_hover_installed = true
-    local function dispatch(hovering)
-        local reg = registries[inst]
-        if reg == nil then return end
-        for _, h in ipairs(reg.hover) do
-            h.fn(inst, hovering)
-        end
-    end
-    inst:ListenForEvent("mouseover", function() dispatch(true) end)
-    inst:ListenForEvent("mouseout", function() dispatch(false) end)
-end
-
---- @param fn function(inst, hovering)
-function ActionUtil:RegisterHoverHandler(inst, priority, fn)
-    RequireInstance(inst, "RegisterHoverHandler")
-    InsertSorted(GetRegistry(inst).hover, priority, fn)
-    InstallHoverListeners(inst)
-end
-
-function ActionUtil:UnregisterHoverHandler(inst, fn)
-    local reg = inst ~= nil and registries[inst] or nil
-    if reg == nil then return end
-    for i = #reg.hover, 1, -1 do
-        if reg.hover[i].fn == fn then table.remove(reg.hover, i) end
-    end
-end
-
---- 与官方同序：新实体先 mouseover，旧实体再 mouseout；不做优先级/去重裁决。
-function ActionUtil:PushHoverChange(oldinst, newinst)
-    if newinst ~= nil and newinst.Transform ~= nil then
-        newinst:PushEvent("mouseover")
-    end
-    if oldinst ~= nil and oldinst.Transform ~= nil then
-        oldinst:PushEvent("mouseout")
-    end
-end
-
--- =============================================
--- [16] 挂载点
+-- [14] 挂载点
 -- 必须放在所有 local 函数之后：Lua 的 local 只对声明之后的代码可见。
 -- 注册方可能早于组件就绪（如 gridalign 在 modmain 期注册全局处理器），
 -- 故在组件挂载时统一补装；每个安装函数各自幂等。
@@ -1353,7 +1155,7 @@ AddComponentPostInit("playercontroller", function(pc, inst)
     InstallDoActionHooks(pc, inst)
     InstallActionButtonHooks(pc, inst)
     InstallClickRPC()
-    InstallRemoteForceMonitor(pc, inst)
+    -- 【隔空强制已注释】InstallRemoteForceMonitor(pc, inst)
 end)
 
 AddComponentPostInit("playeractionpicker", function(pap, inst)
