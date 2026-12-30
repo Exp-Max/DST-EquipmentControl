@@ -178,6 +178,9 @@ GLOBAL.STRINGS.EQUIPMENT_CONTROL =
         CHEST_MEMORY_DISPLAY_MODE   = "箱子记忆显示模式：%s。",
         CHEST_MEMORY_DISPLAY_BUTTON = "切换显示模式（当前：%s）",
 
+        MIDDLE_STORE_FULL           = "无法收纳：附近同类容器已满（堆叠满或无空槽）。",
+        MIDDLE_STORE_NO_CONTAINER   = "无法收纳：附近没有可收纳的同类容器。",
+
         AUTO_SOUL_FIX_JAR_ON    = "自动刷分身已开启",
         AUTO_SOUL_FIX_JAR_OFF   = "自动刷分身已关闭",
     },

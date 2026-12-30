@@ -165,6 +165,9 @@ GLOBAL.STRINGS.EQUIPMENT_CONTROL =
         CHEST_MEMORY_DISPLAY_MODE   = "Chest memory display mode: %s.",
         CHEST_MEMORY_DISPLAY_BUTTON = "Switch display mode (current: %s)",
 
+        MIDDLE_STORE_FULL           = "Cannot store: nearby matching containers are full (stacks full or no free slots).",
+        MIDDLE_STORE_NO_CONTAINER   = "Cannot store: no matching container nearby.",
+
         AUTO_SOUL_FIX_JAR_ON    = "Auto soul jar refresh enabled",
         AUTO_SOUL_FIX_JAR_OFF   = "Auto soul jar refresh disabled",
     },

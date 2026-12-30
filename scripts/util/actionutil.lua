@@ -569,11 +569,11 @@ local function InstallClickRPC()
         -- 【隔空强制已注释】if params == nil then return _orig(rpc, ...) end
         -- 【隔空强制已注释】local nargs = select("#", ...)
         local args = { ... }
-        local player = ThePlayer
-        -- 新的实质点击（非「按键按下」空 RPC）取消上一次待触发，避免走位途中原地补发旧动作。
-        if args[1] ~= nil and player ~= nil then
-            pendingForce[player] = nil
-        end
+        -- local player = ThePlayer
+        -- -- 新的实质点击（非「按键按下」空 RPC）取消上一次待触发，避免走位途中原地补发旧动作。
+        -- if args[1] ~= nil and player ~= nil then
+        --     pendingForce[player] = nil
+        -- end
         if rpc == RPC.LeftClick or rpc == RPC.RightClick then
             local is_right = rpc == RPC.RightClick
             local action_code = args[1]

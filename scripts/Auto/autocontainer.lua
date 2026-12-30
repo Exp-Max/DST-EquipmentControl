@@ -35,6 +35,8 @@ local CameraUtil    = require "util/camerautil"
 local InputUtil     = require "util/inpututil"
 local Containers    = require "containers"
 local ConfigUtil    = require "util/configutil"
+local LogUtil       = require "util/logutil"
+local cflog = LogUtil:Register("craftlog", "[EC-AutoCraft]", "自动制作与多级材料悬停")
 
 local CONFIG = ConfigUtil.CONFIG
 local MODNAME = ConfigUtil.MODNAME
@@ -543,11 +545,19 @@ end
 local function CM_ContainerCanAccept(inst, prefab)
     local replica = InventoryUtil:GetContainerReplica(inst)
     if replica == nil then return false end
+    -- 升级后的储物箱/龙蝇箱等启用无限堆叠（Container:IsFull 只看格数，
+    -- 不反映同类堆还能继续合入）；InventoryUtil:GetMaxSize 返回真实上限而非 math.huge，
+    -- 因此超堆的同类堆会被 cur < max 误判为已满。官方 container_classified 的
+    -- infinitestacksize 网络变量在关闭箱子时同步，可安全用于两种状态。
+    local infinite = replica.IsInfiniteStackSize ~= nil and replica:IsInfiniteStackSize() == true
     if InventoryUtil:IsContainerOpened(replica) then
         local items = replica:GetItems()
         if items ~= nil then
             for _, v in pairs(items) do
                 if v ~= nil and v.prefab == prefab then
+                    if infinite and v.replica ~= nil and v.replica.stackable ~= nil then
+                        return true
+                    end
                     local cur = InventoryUtil:GetStackSize(v)
                     local max = InventoryUtil:GetMaxSize(v)
                     if max ~= nil and cur < max then
@@ -571,12 +581,16 @@ local function CM_ContainerCanAccept(inst, prefab)
                 if slot.prefab == prefab then
                     -- 不可堆叠物品无法合并，只能放进空槽（下方 occupied < total 判定）
                     if slot._stackable then
-                        local cur = slot.stacksize or 1
-                        local max = slot.stackmaxsize
-                        if max == nil then
-                            mergeable = true            -- 记忆缺上限信息，保守认为可合并
-                        elseif cur < max then
-                            mergeable = true
+                        if infinite then
+                            mergeable = true            -- 无限堆叠容器的同类堆永不因数量满而拒绝
+                        else
+                            local cur = slot.stacksize or 1
+                            local max = slot.stackmaxsize
+                            if max == nil then
+                                mergeable = true        -- 记忆缺上限信息，保守认为可合并
+                            elseif cur < max then
+                                mergeable = true
+                            end
                         end
                     end
                 end
@@ -587,16 +601,6 @@ local function CM_ContainerCanAccept(inst, prefab)
     if total > 0 and occupied < total then return true end  -- 仍有空槽
     if total == 0 then return true end                       -- 记忆不可用，保守放行
     return false
-end
-
-local function CM_FindInCon(con, prefab)
-    local container = InventoryUtil:GetContainerReplica(con)
-    if container == nil then return end
-    for k, v in pairs(container:GetItems()) do
-        if v.prefab == prefab then
-            return v, k
-        end
-    end
 end
 
 local function CM_DoSceneAction(target, action)
@@ -617,7 +621,12 @@ local function CM_CanPutIn(container, item)
     local contab = Containers.params[container.prefab]
     local testfn = contab and contab.itemtestfn
     if testfn then
-        return testfn(InventoryUtil:GetContainerReplica(container), item, 1)
+        -- 官方 Container:CanTakeItemInSlot 以 container 组件为第一参数调用 itemtestfn；
+        -- 客户端传 container replica（含 .inst）。部分模组 itemtestfn 会访问服务端组件，
+        -- 这里保守放行并交给服务端 STORE 校验，避免报错中断整条中键链路。
+        local ok, allowed = pcall(testfn, InventoryUtil:GetContainerReplica(container), item, 1)
+        if not ok then return true end
+        return allowed and true or false
     end
     return true
 end
@@ -638,13 +647,44 @@ local function CM_CheckShowmeAndInsight(inst, prefab)
     return ShowMeUtil.ContainerHas(inst, prefab) or InsightUtil.ContainerHas(inst, prefab)
 end
 
+-- 从已打开容器一次取足 num 个同 prefab 物品：遍历所有同物堆逐堆发精确 RPC
+-- （整堆用 MoveItemFromAllOfSlot，零头用 MoveItemFromCountOfSlot），不依赖
+-- 「取首堆 + 延迟补差」——延迟期间客户端 replica 未刷新会重复命中同一旧槽，
+-- 导致箱内另一堆取不到。返回实际发出的取物数量；num 为 nil 时只取首个整堆。
+local function CM_TakeFromOpenedContainer(box, prefab, num, target)
+    local container = InventoryUtil:GetContainerReplica(box)
+    if container == nil then return 0 end
+    local taken = 0
+    for k, item in pairs(container:GetItems()) do
+        if item ~= nil and item.prefab == prefab then
+            local nowsize = InventoryUtil:GetStackSize(item) or 1
+            local want = num ~= nil and math.min(num - taken, nowsize) or nowsize
+            if want > 0 then
+                -- 第三参数是目标容器：nil=取到物品栏，target（锅）=直接投进锅
+                if want >= nowsize then
+                    SendRPCToServer(RPC.MoveItemFromAllOfSlot, k, box, target)
+                else
+                    SendRPCToServer(RPC.MoveItemFromCountOfSlot, k, box, target, want)
+                end
+                taken = taken + want
+            end
+            if num == nil or taken >= num then break end
+        end
+    end
+    cflog:Log("TAKE", "prefab=%s num=%s taken=%d", tostring(prefab), tostring(num), taken)
+    return taken
+end
+
 -- 右键材料/配方 → 从附近容器自动取出物品
 -- target：可选目标容器。默认 nil=取到玩家物品栏；传入锅具则把食材直接投进锅
-local function CM_FindAndRetrieve(prefab, num, deepth, target)
+-- exclude：已取过的容器（本处不足时继续找下一处补差，避免重复命中）
+local function CM_FindAndRetrieve(prefab, num, deepth, target, exclude)
     deepth = deepth or 0
     if deepth > 7 or not prefab then return end
+    exclude = exclude or {}
 
     local box = FindEntity(ThePlayer, 30, function(inst)
+        if exclude[inst] then return false end
         -- 投锅时排除目标锅本身：锅里已有该食材时它也会满足「打开的容器 + 含该物品」，
         -- 被选成来源后会执行「从锅取→投回锅」等于没取。只认锅的空位，从锅以外取。
         if target ~= nil and inst == target then return false end
@@ -674,24 +714,10 @@ local function CM_FindAndRetrieve(prefab, num, deepth, target)
     if box then
         local opened = InventoryUtil:IsContainerOpenedBy(box)
         if opened then
-            local item, k = CM_FindInCon(box, prefab)
-            if num and item then
-                local nowsize = InventoryUtil:GetStackSize(item) or 1
-                local diff = nowsize - num
-                if diff > 0 then
-                    -- 第三参数是目标容器：nil=取到物品栏，target（锅）=直接投进锅
-                    SendRPCToServer(RPC.MoveItemFromCountOfSlot, k, box, target, num)
-                else
-                    SendRPCToServer(RPC.MoveItemFromAllOfSlot, k, box, target)
-                    if diff ~= 0 then
-                        ThePlayer:DoTaskInTime(0.1, function()
-                            CM_FindAndRetrieve(prefab, -diff, deepth + 1, target)
-                        end)
-                    end
-                end
-            elseif k then
-                SendRPCToServer(RPC.MoveItemFromAllOfSlot, k, box, target)
-            else
+            local taken = CM_TakeFromOpenedContainer(box, prefab, num, target)
+            if num ~= nil and taken > 0 and taken < num then
+                exclude[box] = true
+                CM_FindAndRetrieve(prefab, num - taken, deepth + 1, target, exclude)
             end
         else
             CM_DoSceneAction(box, ACTIONS.RUMMAGE)
@@ -765,25 +791,47 @@ end
 -- 中键收纳：鼠标中键点击物品 → 存入附近同类容器
 local function CM_SetupMiddleClickStore()
     local function GetItemUnderMouse()
-        local target = TheInput:GetHUDEntityUnderMouse()
-        local widget = target and target.widget
-        for _ = 1, 5 do
-            if widget == nil then break end
-            if widget.item ~= nil then
-                return widget.item
+        local candidates = {}
+        -- 点击瞬间按当前鼠标位置同步命中（官方 input.lua:521 同源），
+        -- 避免移动与点击同帧时 hoverinst / entitiesundermouse 还是上一帧的控件。
+        if TheSim ~= nil and TheSim.GetEntitiesAtScreenPoint ~= nil then
+            for _, ent in ipairs(TheSim:GetEntitiesAtScreenPoint(TheSim:GetPosition())) do
+                if ent ~= nil and ent.widget ~= nil then
+                    table.insert(candidates, ent.widget)
+                end
             end
-            if widget.tile ~= nil and widget.tile.item ~= nil then
-                return widget.tile.item
+        end
+        local hud = TheInput:GetHUDEntityUnderMouse()
+        if hud ~= nil and hud.widget ~= nil then
+            table.insert(candidates, hud.widget)
+        end
+        for _, ent in ipairs(InputUtil:GetAllEntitiesUnderMouse()) do
+            if ent ~= nil and ent.widget ~= nil then
+                table.insert(candidates, ent.widget)
             end
-            widget = widget.parent
+        end
+        for _, start in ipairs(candidates) do
+            local widget = start
+            for _ = 1, 12 do
+                if widget == nil then break end
+                local item = widget.item ~= nil and widget.item
+                    or (widget.tile ~= nil and widget.tile.item) or nil
+                if item ~= nil and item.prefab ~= nil
+                    and (item.IsValid == nil or item:IsValid()) then
+                    return item
+                end
+                widget = widget.parent
+            end
         end
     end
 
+    -- 返回 (best, reason, rank, distance)：无目标时 reason 用于给出无法收纳的原因
     local function FindRememberedContainer(item)
-        if not ThePlayer then return nil end
+        if not ThePlayer then return nil, "no_player" end
         local px, _, pz = ThePlayer.Transform:GetWorldPosition()
         local entities = TheSim:FindEntities(px, 0, pz, 30, CM_MUST_HAVE_TAGS, CM_CANT_HAVE_TAGS)
         local best, best_rank, best_distance
+        local saw_full = false
 
         for _, inst in ipairs(entities) do
             local replica = InventoryUtil:GetContainerReplica(inst)
@@ -802,29 +850,31 @@ local function CM_SetupMiddleClickStore()
                     rank = 3
                 end
 
-                if rank ~= nil and CM_ContainerCanAccept(inst, item.prefab) then
-                    local pos = inst:GetPosition()
-                    local dx = px - pos.x
-                    local dz = pz - pos.z
-                    local distance = dx * dx + dz * dz
-                    if best == nil or rank < best_rank
-                        or (rank == best_rank and distance < best_distance) then
-                        best = inst
-                        best_rank = rank
-                        best_distance = distance
+                if rank ~= nil then
+                    if CM_ContainerCanAccept(inst, item.prefab) then
+                        local pos = inst:GetPosition()
+                        local dx = px - pos.x
+                        local dz = pz - pos.z
+                        local distance = dx * dx + dz * dz
+                        if best == nil or rank < best_rank
+                            or (rank == best_rank and distance < best_distance) then
+                            best, best_rank, best_distance = inst, rank, distance
+                        end
+                    else
+                        saw_full = true
                     end
                 end
             end
         end
-        return best
+        if best ~= nil then return best, nil, best_rank, best_distance end
+        return nil, saw_full and "full" or "no_container"
     end
 
     -- 中键收纳迁移到 inpututil 通道 I 的 mousebutton 源；加载期注册用全局处理器，
     -- 与 autosoul 的中键跳跃共用同一条分发链（两者命中条件互斥）。
     InputUtil:RegisterInputHandler(nil, "mousebutton", MOUSEBUTTON_MIDDLE, 0,
         function(button, down, x, y)
-            if not down then return end
-            if button ~= MOUSEBUTTON_MIDDLE then return end
+            if not down or button ~= MOUSEBUTTON_MIDDLE then return end
             if TheInput:IsControlPressed(CONTROL_FORCE_INSPECT)
                 or TheInput:IsControlPressed(CONTROL_FORCE_STACK)
                 or TheInput:IsControlPressed(CONTROL_FORCE_TRADE) then
@@ -833,37 +883,76 @@ local function CM_SetupMiddleClickStore()
             local item = GetItemUnderMouse()
             if not item or not item.prefab or not ThePlayer then return end
 
-            local aimbox = FindRememberedContainer(item)
-
-            if aimbox then
-                local controller = ThePlayer.components and ThePlayer.components.playercontroller
-                if controller == nil then return end
-                local ba = BufferedAction(ThePlayer, aimbox, ACTIONS.STORE)
-                controller:RemoteControllerUseItemOnSceneFromInvTile(ba, item)
+            local aimbox, reason, rank, dist = FindRememberedContainer(item)
+            if aimbox == nil then
+                cflog:Log("MID", "drop=%s item=%s", tostring(reason), tostring(item.prefab))
+                local prompts = ConfigUtil.STRINGS and ConfigUtil.STRINGS.PROMPTS
+                if reason == "full" and prompts and prompts.MIDDLE_STORE_FULL then
+                    Say(prompts.MIDDLE_STORE_FULL)
+                elseif reason == "no_container" and prompts and prompts.MIDDLE_STORE_NO_CONTAINER then
+                    Say(prompts.MIDDLE_STORE_NO_CONTAINER)
+                end
+                return
             end
+            local controller = ThePlayer.components and ThePlayer.components.playercontroller
+            if controller == nil then return end
+            local ba = BufferedAction(ThePlayer, aimbox, ACTIONS.STORE)
+            controller:RemoteControllerUseItemOnSceneFromInvTile(ba, item)
+            cflog:Log("MID", "item=%s aim=%s rank=%s dist=%.1f",
+                tostring(item.prefab), tostring(aimbox.prefab), tostring(rank),
+                math.sqrt(dist or 0))
         end)
 end
 
 -- 制作菜单材料悬停高亮 + 右键取物 + 容器绿色高亮
 local function CM_SetupIngredientHighlight()
-    -- 材料图标：从 self.ing.texture 反推 prefab（Exp_Max 同款方案，IngredientUI 构造函数不传 recipe_type）
-    AddClassPostConstruct("widgets/ingredientui", function(self, ...)
+    -- 材料图标：优先取官方传入的 recipe_type（真实 prefab），缺省再从 self.ing.texture 反推
+    AddClassPostConstruct("widgets/ingredientui", function(self, atlas, image, quantity, on_hand,
+        has_enough, name, owner, recipe_type, quant_text_scale, ingredient_recipe)
         local function getPrefab()
-            local str = self.ing and self.ing.texture and self.ing.texture
-            str = tostring(str)
-            local b = str and str:match('[^/]+$')
-            return b and b:gsub('%.tex$', '')
+            if type(recipe_type) == "string" and recipe_type ~= ""
+                and not IsCharacterIngredient(recipe_type) and recipe_type:sub(-9) ~= "_material" then
+                return recipe_type
+            end
+            local str = tostring(self.ing and self.ing.texture and self.ing.texture or "")
+            local b = str:match('[^/]+$')
+            b = b and b:gsub('%.tex$', '')
+            if b and not IsCharacterIngredient(b) and b:sub(-9) ~= "_material" then
+                return b
+            end
+        end
+
+        -- 右键取物统一收敛在此（autocraft 不再重复包装）：按总配方（含中间配方）对该材料的
+        -- 需求总数一次取齐；身上已有部分时先补缺口，已够总需求时继续取一份，便于连续制作多个。
+        -- 不能用官方 on_hand 算缺口：它含已打开容器，从已开箱子取物时 lack<=0 会退化成只取 1 个。
+        local per_craft = (quantity or 0) > 0 and quantity or 1
+        local builder = owner and owner.replica and owner.replica.builder
+        if builder ~= nil then
+            per_craft = math.max(1, RoundBiasedUp(per_craft * builder:IngredientMod()))
         end
 
         local _OnMouseButton = self.OnMouseButton
         function self:OnMouseButton(button, down, ...)
-            if button == MOUSEBUTTON_RIGHT and down and GetTime() ~= self.lasttime then
+            if button == MOUSEBUTTON_RIGHT and down and self.focus and GetTime() ~= self.lasttime then
                 self.lasttime = GetTime()
                 local prefab = getPrefab()
-                local str = self.quant and self.quant.string
-                local num = str and str:match("(%d+)$")
                 if prefab then
-                    CM_FindAndRetrieve(prefab, tonumber(num) or 1)
+                    local root_recipe = Autocraft ~= nil and Autocraft.GetRootRecipe ~= nil
+                        and Autocraft.GetRootRecipe() or nil
+                    local total_need = (root_recipe ~= nil and Autocraft.TotalIngredientNeed ~= nil)
+                        and Autocraft:TotalIngredientNeed(root_recipe, prefab) or 0
+                    total_need = math.max(per_craft, total_need)
+                    local carried = 0
+                    local inv = owner and owner.replica and owner.replica.inventory
+                    if inv ~= nil then
+                        local _, n = inv:Has(prefab, 1, false)
+                        carried = n or 0
+                    end
+                    local lack = total_need - carried
+                    local take = lack > 0 and lack or per_craft
+                    cflog:Log("RMB", "prefab=%s per_craft=%d total_need=%d carried=%d lack=%d take=%d",
+                        prefab, per_craft, total_need, carried, lack, take)
+                    CM_FindAndRetrieve(prefab, take)
                 end
             end
             return _OnMouseButton(self, button, down, ...)

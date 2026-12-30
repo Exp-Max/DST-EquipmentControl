@@ -14,6 +14,8 @@
 --   UnregisterInputHandler(inst, source, key, fn) 按 key 槽 + 函数身份移除已注册处理器
 --   RegisterMoveKeyHandler(inst, priority, fn)   WASD 移动键按下沿 fn(pc)
 --   RegisterUpdateHandler(priority, fn)          官方 TheInput:OnUpdate 之后每帧调用 fn()（InstalUpdateHook 幂等）
+--   RegisterWidgetFocusHandler(widget, priority, fn)  控件焦点边沿 fn(widget, focusing)（通道 L）
+--   UnregisterWidgetFocusHandler(widget, fn)      移除控件焦点处理器
 -- 官方 EventProcessor 忽略返回值（events.lua:42-49），故 fn 返回 "stop" 只停 EC 内部后续处理器，
 -- 不能否决前端/其它模组；否决动作请走 ActionUtil 的动作屏蔽（通道 H）。
 -- 不包装 pc.OnControl：排队论实例级包装会遮蔽；control 源注册在 TheInput 事件总线上，
@@ -23,9 +25,17 @@
 -- 这里统一提供监听分发与改写 hoverinst 时的事件推送，业务只关心 hovering 布尔。
 -- 契约 fn(inst, hovering)
 --
+-- 界面焦点（通道 L）：官方 frontend.lua:918-932 每帧 DoHoverFocusUpdate 用
+-- TheInput:GetAllEntitiesUnderMouse()[1].widget:SetFocus() 驱动 UI 焦点；widget.lua:615-688
+-- 在 focus 边沿调用 OnGainFocus / OnLoseFocus（Button 的 ongainfocus/onlosefocus 字段、
+-- SetOnGainFocus 注册的 ongainfocusfn 都由这条链路触发）。包裹实例方法即可拿到纯边沿事件，
+-- 无需轮询或延迟任务，也不受 CanMouseThrough 改写 hoverinst 的影响。
+-- 契约 fn(widget, focusing)
+--
 -- 查询收敛点（官方 input.lua 查询；返回值/兜底与官方一致，TheInput 不可用时给空值）：
 --   坐标：GetMouseWorldPosition(:251) / GetScreenPosition(:246) / GetWorldXZWithHeight(:256)
 --   悬停：GetAllEntitiesUnderMouse(:263) / GetWorldEntityUnderMouse(:267) / GetHUDEntityUnderMouse(:284)
+--   界面焦点：GetFocusedWidget(frontend.lua:290) / GetHoverWidget(frontend.lua:924-927)
 --   按键：IsKeyDown(:297) / IsMouseDown(:293) / IsControlPressed(:479) / GetAnalogControlValue(:484) / IsCTRLDown(:780)
 --   手柄/控制器：IsMouseEnabled / ControllerAttached(:90) / ControllerConnected(:98) / GetControllerID(:86)
 --               / IsControllerLoggedIn(:46) / GetInputDevices(:104) / GetActiveControlScheme(:489)
@@ -109,6 +119,29 @@ end
 function InputUtil:GetAllEntitiesUnderMouse()
     if TheInput == nil then return {} end
     return TheInput:GetAllEntitiesUnderMouse()
+end
+
+--- 官方 FrontEnd:GetFocusWidget(frontend.lua:290)：当前顶层 screen 的最深焦点控件
+function InputUtil:GetFocusedWidget()
+    if TheFrontEnd == nil or TheFrontEnd.GetFocusWidget == nil then return nil end
+    return TheFrontEnd:GetFocusWidget()
+end
+
+--- 与官方 DoHoverFocusUpdate(frontend.lua:924-927) 同源：光标下最上层 HUD entity 的 widget
+--- （用 entitiesundermouse[1] 而非 hoverinst，避免 CanMouseThrough 改写造成口径不一致）
+function InputUtil:GetHoverWidget()
+    local inst = InputUtil:GetAllEntitiesUnderMouse()[1]
+    return inst ~= nil and inst.widget or nil
+end
+
+--- 控件自身或其子树内是否有焦点（递归 children，哈希集遍历）
+function InputUtil:WidgetSubtreeHasFocus(widget)
+    if widget == nil then return false end
+    if widget.focus then return true end
+    for _, c in pairs(widget.children or {}) do
+        if InputUtil:WidgetSubtreeHasFocus(c) then return true end
+    end
+    return false
 end
 
 -- 手柄 / 控制器相关查询（与官方 input.lua 同名同参；boolean 类统一 == true，数值类给 0 兜底）。
@@ -484,6 +517,67 @@ end
 function InputUtil:RegisterUpdateHandler(priority, fn)
     InsertSorted(updateHandlers, priority, fn)
     InputUtil:InstallUpdateHook()
+end
+
+-- =============================================
+-- [6] 通道 L：界面控件焦点移入 / 移出
+-- 官方 frontend.lua:866 → DoHoverFocusUpdate(:918-932) 每帧以鼠标下 HUD entity 的
+-- widget:SetFocus() 驱动焦点；widget.lua:659-688 / 632-657 / 615-630 只在 focus 边沿
+-- 调 OnGainFocus / OnLoseFocus。包裹实例方法即可拿到与官方同源的边沿事件（先 over 后 out），
+-- 包括键盘导航与 SetFocus 主动切换，不依赖 DoHoverFocusUpdate 的轮询。
+-- 注意：Button:OnGainFocus 内部先调 ongainfocus 字段，Widget:SetFocus 随后才调 ongainfocusfn，
+-- 本通道的回调排在 OnGainFocus 之后、ongainfocusfn 之前；Button:OnEnable/OnDisable 会按
+-- IsFocusedState 主动调 OnGainFocus/OnLoseFocus，属官方原行为。
+-- 契约 fn(widget, focusing)
+-- =============================================
+
+-- 处理器列表直接挂在控件上（与控件同生命周期，避免弱键表值反向引用控件导致无法回收）
+local function InstallWidgetFocusWrapper(widget)
+    if widget._ec_focus_wrapped then return end
+    widget._ec_focus_wrapped = true
+    widget._ec_focus_handlers = widget._ec_focus_handlers or {}
+    local old_gain = widget.OnGainFocus
+    local old_lose = widget.OnLoseFocus
+    widget.OnGainFocus = function(self, ...)
+        if old_gain ~= nil then old_gain(self, ...) end
+        for _, h in ipairs(self._ec_focus_handlers or {}) do
+            h.fn(self, true)
+        end
+    end
+    widget.OnLoseFocus = function(self, ...)
+        if old_lose ~= nil then old_lose(self, ...) end
+        for _, h in ipairs(self._ec_focus_handlers or {}) do
+            h.fn(self, false)
+        end
+    end
+end
+
+--- @param fn function(widget, focusing)
+function InputUtil:RegisterWidgetFocusHandler(widget, priority, fn)
+    RequireInstance(widget, "RegisterWidgetFocusHandler")
+    local list = widget._ec_focus_handlers
+    if list == nil then
+        list = {}
+        widget._ec_focus_handlers = list
+    end
+    InsertSorted(list, priority, fn)
+    InstallWidgetFocusWrapper(widget)
+end
+
+function InputUtil:UnregisterWidgetFocusHandler(widget, fn)
+    local list = widget ~= nil and widget._ec_focus_handlers or nil
+    if list == nil then return end
+    for i = #list, 1, -1 do
+        if list[i].fn == fn then table.remove(list, i) end
+    end
+end
+
+--- 走官方 SetFocus 链路恢复控件焦点（重建材料图标后鼠标未移动时可用）；
+--- 若控件带 focus_forward 则按官方规则转发
+function InputUtil:SetWidgetFocus(widget)
+    if widget ~= nil and type(widget.SetFocus) == "function" then
+        widget:SetFocus()
+    end
 end
 
 return InputUtil
