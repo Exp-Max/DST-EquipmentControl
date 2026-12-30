@@ -4,7 +4,8 @@
 -- 数据链路（按职责分层，彼此只经公开接口衔接）：
 --   util/showmeutil + util/insightutil —— 附近箱子内容（对应 finder.lua）
 --   util/craftutil                     —— 配方递归规划（对应 planner.lua）
---   Auto/automedal                     —— 勋章协同：制作前置材料时切巧手，真正做 build_tag 配方时切前置勋章
+--   Auto/automedal                     —— 勋章操作原语与 craft 上下文（经 ConfigUtil 注册表调用）
+--   本模块（Autocraft）                 —— 制作入口统一切前置勋章 / 巧手组
 --
 -- 本模块由 modmain 通过 modimport 加载（顶层用 AddClassPostConstruct 等 mod API），
 -- 以全局 Autocraft 暴露自身。
@@ -12,6 +13,7 @@
 local CraftUtil = require "util/craftutil"
 local ConfigUtil = require "util/configutil"
 local InputUtil = require "util/inpututil"
+local ItemUtil = require "util/itemutil"
 local PlayerUtil = require "util/playerutil"
 local LogUtil = require "util/logutil"
 local cflog = LogUtil:Register("craftlog", "[EC-AutoCraft]", "自动制作与多级材料悬停")
@@ -180,9 +182,34 @@ end
 --------------------------------------------------------------------------------
 -- 三、制作按钮 hook：制作前置材料时切巧手，真正做 build_tag 配方时切勋章
 --------------------------------------------------------------------------------
--- automedal 已移除配方页预切勋章的钩子，前置勋章只在真正制作该 build_tag 配方前切；
--- 前置精炼材料经本模块逐个制作时由 _HandleCraftRecipe 走"无 builder_tag → 切巧手"分支，
--- 两者不再互相顶替。
+-- 制作联动沿用 automedal 的「联动→缺项回退」写法（同 DEVOUR / thorny 联动）：
+--   前置勋章 + 巧手组联动成立的条件 = 配方有 builder_tag、非角色自带、且前置勋章在手/已生效；
+--   融合箱两者共存，单勋章槽前置优先；缺前置则联动不成立，回退到只切巧手组。
+local function EquipCraftMedals(recipe)
+    if not TUNING.FUNCTIONAL_MEDAL_IS_OPEN then return end
+    local api = ConfigUtil:GetAutoMedalAPI()
+    if api == nil then return end
+    local bt = recipe and recipe.builder_tag
+    local prefabs = bt and api.GetMedalsByPlayerTag(bt) or nil
+    local inherent_tag = bt and ThePlayer and PlayerUtil:HasInherentTag(bt) or false
+    local equipped = api.GetEquippedMedal()
+
+    if bt and prefabs and not inherent_tag
+        and (PlayerUtil:HasBuilderTagFromMedal(bt, equipped) or api.FindMedal(prefabs) ~= nil) then
+        -- 联动先登记动作上下文，融合箱补巧手时不把刚换入的前置勋章顶出去
+        api.SetCraftContext(prefabs)
+        if not PlayerUtil:HasBuilderTagFromMedal(bt, equipped) then
+            api.AutoEquipMedal(prefabs)
+            equipped = api.GetEquippedMedal()
+        end
+        if equipped and ItemUtil:HasTag(equipped, "multivariate_certificate") then
+            api.EquipHandyCraftMedal()
+        end
+        return
+    end
+    -- 无前置需求 / 缺前置勋章：回退到只切巧手组
+    api.EquipHandyCraftMedal()
+end
 
 -- 返回能提供 builder_tag 的前置勋章 prefabs（在手但未佩戴生效时）；否则 nil。
 -- 与 PlayerUtil:HasBuilderTagFromMedal 的区别：后者只判断"已佩戴勋章是否已生效"，
@@ -230,16 +257,11 @@ local function EquipBuilderTagThen(owner, recipe, skin)
         end
     end
 
+    EquipCraftMedals(recipe)
     if owner:HasTag(bt) then
         do_make()
         return true
     end
-
-    local api = ConfigUtil:GetAutoMedalAPI()
-    if api == nil then return false end
-    local prefabs = api.GetMedalsByPlayerTag(bt)
-    if prefabs == nil or #prefabs == 0 then return false end
-    api.AutoEquipMedal(prefabs)
 
     -- 只等 tag 回传生效，不引入 busy / still_valid 闸门；有界一次性任务链，可回收
     local tries = 0
@@ -282,12 +304,9 @@ end
 -- 前置链最后一步前先切好 builder_tag 勋章并等 tag 回传，避免 AutoEquipMedal
 -- 与制作 RPC 同帧发出导致服务端 CanLearn 尚为假（NO_TECH）
 local function EnsureBuilderTagMedal(owner, recipe)
+    EquipCraftMedals(recipe)
     local bt = recipe and recipe.builder_tag
     if bt == nil or owner:HasTag(bt) or PlayerUtil:HasInherentTag(bt) == true then return true end
-    local api = ConfigUtil:GetAutoMedalAPI()
-    local prefabs = api ~= nil and api.GetMedalsByPlayerTag(bt) or nil
-    if prefabs == nil or #prefabs == 0 or api.FindMedal(prefabs) == nil then return false end
-    api.AutoEquipMedal(prefabs)
     for _ = 1, 40 do
         if not owner:IsValid() then return false end
         if owner:HasTag(bt) then return true end
@@ -326,7 +345,7 @@ local function RunCraftChain(owner, recipe, crafts)
     for i, step in ipairs(crafts) do
         if not (owner:IsValid() and not owner:HasTag("playerghost")) then return end
         if not WaitNotBusy(owner) then return end
-        -- 前置精炼材料逐个制作：每步都过 automedal 的 _HandleCraftRecipe → 切巧手
+        EquipCraftMedals(step.recipe)
         for _ = 1, (step.batches or 1) do
             if not WaitNotBusy(owner) then return end
             CraftUtil:UnequipFor(owner, step.recipe)
@@ -441,6 +460,7 @@ local function InstallBuildButtonHook()
                                     return
                                 end
                             end
+                            EquipCraftMedals(recipe)
                         end
                     end
                     return onclick()
@@ -861,6 +881,7 @@ local function InstallIngredientUIHook()
                             and GetBuilderTagMedalPrefabs(sub.builder_tag) ~= nil then
                             EquipBuilderTagThen(owner, sub, GetRecipeSkin(sub))
                         else
+                            EquipCraftMedals(sub)
                             cflog:Log("LMB", "prefab=%s recipe=%s make_direct", prefab, tostring(sub.name))
                             b:MakeRecipeFromMenu(sub, GetRecipeSkin(sub))
                         end
